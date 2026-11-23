@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 
 from .. import net
 from ..asr import WhisperAsr
-from ..audio import MicCapture, WavSource
+from ..audio import WavSource, create_capture
 from ..bilingual import BidirectionalPiperTts, BidirectionalTranslator, language_pair
 from ..bus import EventBus
 from ..config import Settings, load_settings
@@ -78,7 +78,8 @@ class AppContext:
     pipeline: ClassroomPipeline
     education: EducationService
     session_id: str | None = None
-    capture: MicCapture | None = None
+    from .audio_backends import AudioCapture
+    capture: AudioCapture | None = None
     wav_task: asyncio.Task | None = None
     model_status: dict[str, Any] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
@@ -496,7 +497,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ctx.pipeline.start(session_id, asyncio.get_running_loop())
         load_errors = {k: v for k, v in ctx.model_status.items() if not v.get("loaded")}
         if body.capture == "mic":
-            cap = MicCapture(device=settings.audio.device, sample_rate=settings.audio.sample_rate)
+            cap = create_capture(
+                device=settings.audio.device,
+                sample_rate=settings.audio.sample_rate,
+                backend=settings.audio.backend,
+            )
             cap.start(ctx.pipeline.submit_audio)
             ctx.capture = cap
         elif body.capture == "wav":

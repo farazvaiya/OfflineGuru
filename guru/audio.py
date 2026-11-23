@@ -3,12 +3,17 @@
 The segmenter is deliberately pure logic (no threads, no I/O) so it can be unit
 tested with synthetic audio.  Capture back-ends only produce 16 kHz mono
 ``float32`` frames.
+
+This module also provides a factory for cross-platform audio capture backends:
+- SoundDeviceCapture: cross-platform via python-sounddevice (PortAudio)
+- AreCapture: Linux-only via arecord subprocess (legacy)
 """
 
 from __future__ import annotations
 
 import logging
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -23,6 +28,14 @@ log = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
+
+# Re-export from audio_backends for backward compatibility
+from .audio_backends import (
+    AudioCapture,
+    SoundDeviceCapture,
+    AreCapture,
+    create_capture,
+)
 
 
 @dataclass
