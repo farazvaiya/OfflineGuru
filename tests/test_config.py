@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
 from pathlib import Path
 
-import pytest
-
-from guru.config import load_settings, Settings, AsrConfig, TranslateConfig, EducationConfig, AudioConfig
+from guru.config import AsrConfig, AudioConfig, EducationConfig, Settings, TranslateConfig, load_settings
 
 
 def test_default_settings():
@@ -158,4 +155,4 @@ def test_settings_dataclass_structure():
 
 
 # Need to import these for the test above
-from guru.config import TtsConfig, ServerConfig, StorageConfig
+from guru.config import ServerConfig, StorageConfig, TtsConfig

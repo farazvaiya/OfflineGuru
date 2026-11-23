@@ -44,8 +44,8 @@ from typing import Any
 import numpy as np
 
 from .audio import SAMPLE_RATE, Segment, Segmenter, WavSource
-from .bus import EventBus
 from .bilingual import TurnLanguageRouter
+from .bus import EventBus
 from .config import Settings
 from .realtime import (
     LatencyRecorder,

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
-
-from guru.education.grading import grade, grade_short, grade_mcq, _SCIENCE_SYNONYMS, _wordnet_synonyms
+from guru.education.grading import _SCIENCE_SYNONYMS, _wordnet_synonyms, grade, grade_short
 
 
 def make_question(overrides: dict = None) -> dict:
@@ -118,7 +116,7 @@ def test_wordnet_synonym_paraphrase():
     q = make_question({"rubric_terms": ["photosynthesis"]})
     # "carbon fixation" is a WordNet synonym for photosynthesis
     result = grade(q, "carbon fixation in plants")
-    assert result.is_correct is not False, f"Synonym should not be marked wrong"
+    assert result.is_correct is not False, "Synonym should not be marked wrong"
 
 
 def test_bangla_english_mixed():

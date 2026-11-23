@@ -28,8 +28,8 @@ def test_models():
     This fixture loads ASR, MT, and TTS models. It's session-scoped
     so models are loaded only once for the entire test run.
     """
-    from guru.config import load_settings
     from guru.asr import WhisperAsr
+    from guru.config import load_settings
     from guru.translate import MarianTranslator
     from guru.tts import PiperTts
 
@@ -84,7 +84,7 @@ def demo_wav():
 @pytest.fixture
 def test_settings(tmp_path):
     """Settings with a temporary database path."""
-    from guru.config import Settings, load_settings
+    from guru.config import load_settings
 
     settings = load_settings()
     settings.storage.db_path = str(tmp_path / "test.db")
