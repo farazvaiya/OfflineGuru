@@ -197,7 +197,7 @@ def _forget_session_audio(storage: Storage, tts: Any, session_id: str) -> int:
     return tts.forget_cached(texts)
 
 
-def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[str, Any]], int]:
+def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[str, Any]], int, bool]:
     """Return chunk rows for storage, each with its Bangla side where possible.
 
     Chunks that are already Bangla are their own ``text_bn``. English chunks are
@@ -243,7 +243,8 @@ def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[s
         for index, translated in zip(batch, translations):
             if translated.text and not translated.skipped:
                 rows[index]["text_bn"] = translated.text
-    return rows, sum(1 for r in rows if r["text_bn"])
+    truncated = chars > BILINGUAL_CHAR_BUDGET or (time.monotonic() - started) > BILINGUAL_TIME_BUDGET_S
+    return rows, sum(1 for r in rows if r["text_bn"]), truncated
 
 
 def _purge_expired(storage: Storage, settings: Settings, data_dir: Path, tts: Any) -> None:
@@ -706,7 +707,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             chunks = await asyncio.to_thread(chunk_pages, pages)
             processing_ms = round((time.perf_counter() - started) * 1000, 1)
             index_started = time.perf_counter()
-            chunk_rows, bilingual = await asyncio.to_thread(_bilingual_chunks, ctx, chunks)
+            chunk_rows, bilingual, bilingual_truncated = await asyncio.to_thread(_bilingual_chunks, ctx, chunks)
             index_ms = round((time.perf_counter() - index_started) * 1000, 1)
         except DocumentError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -726,6 +727,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         session_id=session_id)
         return {"document": doc, "duplicate": not created, "chunks": len(chunks),
                 "processing_ms": processing_ms, "bilingual_chunks": bilingual,
+                "bilingual_truncated": bilingual_truncated,
                 "index_ms": index_ms}
 
     @app.get("/api/teacher/session/{session_id}/documents")
