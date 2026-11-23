@@ -593,7 +593,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not seg:
             raise HTTPException(404, "Segment not found")
         teacher_session(seg["session_id"], x_teacher_token)
-        storage.update_segment_text(segment_id, en=body.en, bn=body.bn)
+        # Update both the language-specific fields and the canonical source/translated text
+        source_lang = seg.get("source_language", "en")
+        target_lang = seg.get("target_language", "bn")
+        update_fields = {}
+        if body.en is not None:
+            update_fields["en"] = body.en
+            if source_lang == "en":
+                update_fields["source_text"] = body.en
+            elif target_lang == "en":
+                update_fields["translated_text"] = body.en
+        if body.bn is not None:
+            update_fields["bn"] = body.bn
+            if source_lang == "bn":
+                update_fields["source_text"] = body.bn
+            elif target_lang == "bn":
+                update_fields["translated_text"] = body.bn
+        storage.update_segment(segment_id, **update_fields)
         updated = storage.get_segment(segment_id) or seg
         ctx.bus.publish(
             {"type": "segment.updated", "session_id": seg["session_id"], "segment": _public_segment(updated)},
