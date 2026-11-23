@@ -462,6 +462,22 @@ class Storage:
             self._conn.commit()
             return cur.rowcount > 0
 
+    # -- glossary helpers (uses materials table with kind="glossary") ---
+    def get_glossary(self, session_id: str) -> list[dict[str, Any]]:
+        """Return glossary entries for a session."""
+        material = self.get_material(session_id, "glossary")
+        if not material:
+            return []
+        return material.get("content", {}).get("entries", [])
+
+    def upsert_glossary(self, session_id: str, entries: list[dict[str, Any]]) -> str:
+        """Upsert glossary entries for a session."""
+        return self.upsert_material(
+            session_id, "glossary",
+            {"entries": entries},
+            status="approved",
+        )
+
     # -- students --------------------------------------------------------
     def add_student(self, session_id: str, name: str) -> dict[str, Any]:
         sid = uuid.uuid4().hex[:12]
