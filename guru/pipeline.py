@@ -822,7 +822,7 @@ class ClassroomPipeline:
         self._latency.add("translate_ms", translation.latency_ms)
         self._latency.add("e2e_ms", e2e_ms)
         if not translation.numbers_preserved:
-            log.warning("numbers lost in translation %s: %s", seg["id"], seg["missing_numbers"])
+            log.warning("numbers lost in translation %s: %s", seg["id"], translation.missing_numbers)
 
         if self.stats.first_caption_ms is None and self._speech_started_at is not None:
             self.stats.first_caption_ms = round(
