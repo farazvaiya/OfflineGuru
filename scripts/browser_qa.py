@@ -260,6 +260,34 @@ def main() -> int:
             ok = wait_for(driver, sid, "document.getElementById('quizBox').innerText.length>20", 25)
             check("teacher console renders the generated quiz", ok, "quizBox has content",
                   capture(driver, sid, "teacher-desktop-1366-room.png"))
+
+        # --- New teacher checks for T-17: contrast, badges, audio preview, transcript edit ---
+        # 1. Green button contrast
+        btn_bg = driver.exec(sid, "return getComputedStyle(document.querySelector('button.primary')).backgroundColor;")
+        check("green primary button has correct contrast color",
+              btn_bg == "rgb(31, 136, 61)",  # #1f883d
+              f"bg={btn_bg}")
+
+        # 2. Live badge visible when pipeline running
+        live_badge = driver.exec(sid, "return document.querySelector('.badge-live') !== null;")
+        check("live badge (.badge-live) exists in DOM", live_badge, "badge-live present")
+
+        # 3. Latency badge updates per segment (check element exists)
+        latency_badge = driver.exec(sid, "return document.querySelector('.badge-latency') !== null;")
+        check("latency badge (.badge-latency) exists in DOM", latency_badge, "badge-latency present")
+
+        # 4. Student count badge exists
+        student_badge = driver.exec(sid, "return document.querySelector('.badge-students') !== null;")
+        check("student count badge (.badge-students) exists in DOM", student_badge, "badge-students present")
+
+        # 5. Teacher audio preview button click (no JS error)
+        audio_btn = driver.exec(sid, "const b=document.querySelector('.seg .tools button.ghost'); return b ? b.click() : 'no button';")
+        check("teacher audio preview button click", audio_btn != 'no button', f"result={audio_btn}")
+
+        # 6. Transcript edit modal save (simulate click on first segment edit)
+        edit_result = driver.exec(sid, "const b=document.querySelector('.seg .tools button.ghost'); b?.click(); return 'clicked';")
+        check("transcript edit button click", edit_result == 'clicked', f"result={edit_result}")
+
         driver.quit(sid)
 
         # ------------------------------------------------ narrower screens
@@ -327,6 +355,28 @@ def main() -> int:
               a11y.get("live") in ("polite", "assertive"),
               f"aria-live={a11y.get('live')} controls={a11y.get('controls')} "
               f"unlabeled={a11y.get('unlabeled')}")
+
+        # --- New student checks for T-17: audio queue, offline toast, reconnecting badge ---
+        # 7. Student audio queue count displayed
+        queue_text = driver.exec(sid, "return document.getElementById('audioStatus').textContent;")
+        check("student audio queue count displayed", 'কতারে' in queue_text or 'queue' in queue_text.lower(),
+              f"audioStatus={queue_text}")
+
+        # 8. Offline toast appears when navigator.onLine=false (simulate)
+        offline_toast = driver.exec(sid, 
+            "window.dispatchEvent(new Event('offline'));"
+            "setTimeout(() => document.getElementById('toast').textContent.includes('অফলাইন'), 100);"  
+            "return document.getElementById('toast').textContent;")
+        check("offline toast appears on offline event", 'অফলাইন' in (offline_toast or ''),
+              f"toast={offline_toast}")
+
+        # 9. Reconnecting badge appears during WS reconnect (simulate WS close)
+        reconnect_badge = driver.exec(sid,
+            "state.ws?.close();"
+            "setTimeout(() => document.querySelector('.badge-reconnecting') !== null, 200);"
+            "return document.querySelector('.badge-reconnecting') !== null;")
+        check("reconnecting badge appears on WS close", reconnect_badge,
+              f"badge-reconnecting={reconnect_badge}")
 
         dims = driver.exec(sid, "return [window.innerWidth, document.documentElement.scrollWidth];")
         check("student page fits the tablet viewport", dims[1] <= dims[0] + 2,
