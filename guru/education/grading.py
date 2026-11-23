@@ -14,6 +14,7 @@ Design rules (from the project constraints):
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,7 +23,8 @@ from typing import Any
 
 from ..translate import normalize_digits
 from .transcript_utils import content_words, format_timestamp
-from ..config import load_settings
+
+log = logging.getLogger(__name__)
 
 # Load bundled science synonyms for offline synonym-aware grading
 _SCIENCE_SYNONYMS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "glossary" / "science_synonyms.json"
@@ -30,7 +32,8 @@ _SCIENCE_SYNONYMS: dict[str, list[str]] = {}
 if _SCIENCE_SYNONYMS_PATH.is_file():
     try:
         _SCIENCE_SYNONYMS = json.loads(_SCIENCE_SYNONYMS_PATH.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        log.debug("Failed to load science synonyms", exc_info=exc)
         _SCIENCE_SYNONYMS = {}
 
 # WordNet integration (optional, offline via bundled nltk_data)
@@ -40,7 +43,8 @@ try:
     nltk.data.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "data" / "glossary" / "nltk_data"))
     from nltk.corpus import wordnet as _wn
     _WORDNET_AVAILABLE = True
-except Exception:
+except Exception as exc:
+    log.debug("WordNet unavailable", exc_info=exc)
     _WORDNET_AVAILABLE = False
 
 
@@ -154,8 +158,8 @@ def _expand_rubric_terms(pairs: list[tuple[str, str]], session_id: str | None) -
     session_glossary = {}
     if session_id:
         try:
-            from ..storage import Storage
             from ..config import load_settings
+            from ..storage import Storage
             settings = load_settings()
             storage = Storage(settings.resolve(settings.storage.db_path))
             glossary_entries = storage.get_glossary(session_id)
@@ -168,8 +172,8 @@ def _expand_rubric_terms(pairs: list[tuple[str, str]], session_id: str | None) -
                 if src and bn_term:
                     session_glossary.setdefault(src, []).append(bn_term)
             storage.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Failed to load session glossary", exc_info=exc)
 
     for en_term, bn_term in pairs:
         # Always include the original term

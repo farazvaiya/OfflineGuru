@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -31,10 +30,9 @@ FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
 
 # Re-export from audio_backends for backward compatibility
 from .audio_backends import (
-    AudioCapture,
-    SoundDeviceCapture,
-    AreCapture,
-    create_capture,
+    AreCapture,  # noqa: F401
+    SoundDeviceCapture,  # noqa: F401
+    create_capture,  # noqa: F401
 )
 
 
@@ -280,8 +278,8 @@ class MicCapture:
             if remaining:
                 self._stderr_tail = (self._stderr_tail + remaining)[-4096:]
                 log.debug("stderr drainer final %d bytes", len(remaining))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("stderr drainer final read failed", exc_info=exc)
 
     def _run(self, on_frames: Callable[[np.ndarray], None]) -> None:
         assert self._proc is not None and self._proc.stdout is not None

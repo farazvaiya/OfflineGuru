@@ -35,7 +35,7 @@ class TurnLanguageRouter:
 
     def __init__(self, source_language: str = "en", min_letters: int = 12,
                  confidence: float = 0.78) -> None:
-        source, target = language_pair(source_language)
+        source, _target = language_pair(source_language)
         self.requested_source = source
         self.source_language = "en" if source == "auto" else source
         self.target_language = "bn" if self.source_language == "en" else "en"
