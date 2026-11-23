@@ -33,6 +33,32 @@ function setConn(kind, text) {
   $("connText").textContent = text;
 }
 
+function updateStatusBadge(status, latencyMs, studentCount) {
+  const pill = $("connPill");
+  const dot = $("connDot");
+  const text = $("connText");
+  
+  // Clear all status classes
+  pill.className = "pill";
+  dot.className = "dot";
+  
+  if (status === "running") {
+    dot.classList.add("live");
+    pill.classList.add("badge-live");
+    text.textContent = `🟢 LIVE  ⚡ ${(latencyMs/1000).toFixed(1)}s  👥 ${studentCount}`;
+  } else if (status === "paused") {
+    dot.classList.add("warn");
+    pill.classList.add("badge-paused");
+    text.textContent = `⏸ PAUSED  👥 ${studentCount}`;
+  } else if (status === "reconnecting") {
+    pill.classList.add("badge-reconnecting");
+    text.textContent = "🔄 RECONNECTING…";
+  } else {
+    dot.classList.add("off");
+    text.textContent = "নিষ্ক্রিয়";
+  }
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     ...opts,
@@ -91,7 +117,7 @@ async function loadRoom() {
     $("segCount").textContent = `${data.segments} অংশ`;
     renderStudents(data.students || []);
     renderHealth(data);
-    updateControls(data.pipeline?.status || "idle");
+    updateControls(data.pipeline?.status || "idle", data.pipeline?.stats?.e2e_ms?.p50, data.students?.length || 0);
     await loadSegments();
     await loadMaterials();
     await loadDocuments();
@@ -103,7 +129,7 @@ async function loadRoom() {
   }
 }
 
-function updateControls(status) {
+function updateControls(status, latencyMs, studentCount) {
   const running = status === "running";
   const paused = status === "paused";
   const idle = status === "idle";
@@ -112,8 +138,11 @@ function updateControls(status) {
   $("pauseBtn").classList.toggle("hidden", !running);
   $("resumeBtn").classList.toggle("hidden", !paused);
   $("stopBtn").classList.toggle("hidden", idle);
-  setConn(running ? "live" : paused ? "warn" : "off",
-    running ? "লাইভ" : paused ? "বিরতিতে" : "নিষ্ক্রিয়");
+  
+  // Use new badge system with latency and student count
+  const latency = latencyMs || 0;
+  const students = studentCount || 0;
+  updateStatusBadge(status, latency, students);
 }
 
 async function control(path, body) {
@@ -122,7 +151,7 @@ async function control(path, body) {
       method: "POST",
       body: body ? JSON.stringify(body) : undefined,
     });
-    updateControls(data.pipeline?.status || "running");
+    updateControls(data.pipeline?.status || "running", data.pipeline?.stats?.e2e_ms?.p50, data.pipeline?.stats?.segments_translated || 0);
     if (path === "start" && data.warnings?.length) data.warnings.forEach(toast);
     if (path === "start" && data.pipeline?.status !== "running") toast("পাইপলাইন শুরু হয়নি");
     return data;
@@ -580,7 +609,7 @@ async function pollHealth() {
     renderHealth(data);
     $("segCount").textContent = `${data.segments} অংশ`;
     renderStudents(data.students || []);
-    updateControls(data.pipeline?.status || "idle");
+    updateControls(data.pipeline?.status || "idle", data.pipeline?.stats?.e2e_ms?.p50, data.students?.length || 0);
   } catch (_) {}
 }
 
@@ -712,6 +741,7 @@ function connectWs() {
     if (msg.type === "materials.updated") { loadMaterials(); return; }
     if (msg.type === "answer.submitted") { loadAnswers(); return; }
     if (msg.type === "classroom") { updateControls(msg.status); }
+    if (msg.type === "pipeline.status") { updateControls(msg.status, msg.latency_ms, msg.student_count); }
   };
   ws.onclose = () => {
     setConn("warn", "পুনঃসংযোগ…");

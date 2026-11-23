@@ -145,6 +145,9 @@ function connectWs() {
   const ws = new WebSocket(`${proto}://${location.host}/ws/student?token=${encodeURIComponent(state.token)}`);
   state.ws = ws;
 
+  // Show reconnecting state immediately
+  setConnection("warn", "🔄 RECONNECTING…");
+
   ws.onopen = () => {
     state.retry = 0;
     setConnection("live", "লাইভ");
@@ -336,8 +339,13 @@ function updateAudioBtn() {
 function updateAudioStatus(kind, seq = null) {
   state.audioStatus = kind;
   const el = $("audioStatus"); if (!el) return;
-  const labels = { disabled:"অডিও চালু করতে একবার “শুনতে শুরু করুন” চাপুন", enabled:"অডিও চালু", waiting:"অডিওর অপেক্ষায়…", blocked:"অডিও প্লেব্যাক ব্লক হয়েছে — আবার শুনতে শুরু করুন চাপুন", error:"অডিও ত্রুটি — পরের অংশ চালানোর চেষ্টা হবে", playing:seq == null ? "অডিও চলছে" : "অডিও চলছে · অংশ " + seq };
-  el.textContent = labels[kind] || labels.error; el.dataset.state = kind;
+  const queueCount = state.audioQueue.length;
+  const baseLabels = { disabled:"অডিও চালু করতে একবার “শুনতে শুরু করুন” চাপুন", enabled:"অডিও চালু", waiting:"অডিওর অপেক্ষায়…", blocked:"অডিও প্লেব্যাক ব্লক হয়েছে — আবার শুনতে শুরু করুন চাপুন", error:"অডিও ত্রুটি — পরের অংশ চালানোর চেষ্টা হবে", playing:seq == null ? "অডিও চলছে" : "অডিও চলছে · অংশ " + seq };
+  let text = baseLabels[kind] || baseLabels.error;
+  if (queueCount > 0 && kind !== "playing") {
+    text += ` (${queueCount} কতারে)`;
+  }
+  el.textContent = text; el.dataset.state = kind;
   if (seq != null) el.dataset.playingSeq = String(seq); else delete el.dataset.playingSeq;
 }
 const AUDIO_GAP_WAIT_MS=1200, MAX_AUDIO_LAG_SEQUENCES=8, MAX_QUEUED_AUDIO=8;
@@ -754,4 +762,12 @@ if (["localhost", "127.0.0.1"].includes(location.hostname)) {
     setConnection("off", "সংযোগ নেই");
     $("joinView").classList.remove("hidden");
   }
+function showOfflineToast() {
+  if (!navigator.onLine) {
+    toast("অফলাইন মোড — ক্যাপশন ও কুইজ কাজ করবে, অডিও ডাউনলোড বন্ধ");
+  }
+}
+window.addEventListener("offline", showOfflineToast);
+window.addEventListener("online", () => toast("আনলাইন ফিরেছে"));
+
 })();
