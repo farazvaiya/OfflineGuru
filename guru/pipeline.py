@@ -222,12 +222,15 @@ class ClassroomPipeline:
         """Called (in the ASR thread) whenever a final segment is stored."""
         self._on_final = cb
 
-    def start(self, session_id: str, loop: Any) -> None:
+    def start(self, session_id: str, loop: Any, hotwords: str = "") -> None:
         if self.status == "running":
             return
         self.session_id = session_id
         session = self.storage.get_session(session_id) or {}
         self.configure_languages(session.get("source_lang", "en"))
+        # Apply hotwords for this session (scoped, not global)
+        if hasattr(self.asr, "cfg") and hotwords:
+            self.asr.cfg.hotwords = hotwords.strip()[:300]
         self.loop = loop
         self._segmenter = self._new_segmenter()
         # A custom ASR adapter that cannot emit word timestamps falls back to

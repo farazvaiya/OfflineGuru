@@ -377,17 +377,52 @@ class Storage:
         self.update_segment(segment_id, **fields)
 
     def override_answer(self, answer_id: str, is_correct: bool) -> dict[str, Any] | None:
-        """Teacher correction of an automatically graded answer."""
+        """Teacher correction of an automatically graded answer.
+        Recalculates topic_stats for the affected student/session."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM answers WHERE id=?", (answer_id,)).fetchone()
             if not row:
                 return None
+            old_correct = row["is_correct"]
+            session_id = row["session_id"]
+            student_id = row["student_id"]
+            question_id = row["question_id"]
+            quiz_id = row["quiz_id"]
+            
+            # Get the question's topic from the quiz
+            quiz = self.get_material(session_id, "quiz")
+            topic = "general"
+            if quiz:
+                for q in quiz.get("content", {}).get("questions", []):
+                    if q.get("id") == question_id:
+                        topic = q.get("topic", "general")
+                        break
+            
+            # Update the answer
             self._conn.execute(
                 "UPDATE answers SET is_correct=?, teacher_override=1, needs_review=0 WHERE id=?",
                 (1 if is_correct else 0, answer_id),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM answers WHERE id=?", (answer_id,)).fetchone()
+            
+            # Recalculate topic_stats if the correctness changed
+            if old_correct != (1 if is_correct else 0):
+                if old_correct is not None:
+                    # Decrement old stats
+                    self._conn.execute(
+                        "UPDATE topic_stats SET attempts=attempts-1, correct=correct-? WHERE session_id=? AND student_id=? AND topic=?",
+                        (1 if old_correct else 0, session_id, student_id, topic),
+                    )
+                # Increment new stats
+                self._conn.execute(
+                    "INSERT INTO topic_stats (session_id, student_id, topic, attempts, correct, updated_at)"
+                    " VALUES (?,?,?,1,?,?)"
+                    " ON CONFLICT(session_id, student_id, topic) DO UPDATE SET "
+                    " attempts=attempts+1, correct=correct+excluded.correct, updated_at=excluded.updated_at",
+                    (session_id, student_id, topic, 1 if is_correct else 0, _now()),
+                )
+                self._conn.commit()
         return dict(updated) if updated else None
 
     def get_segment(self, segment_id: str) -> dict[str, Any] | None:

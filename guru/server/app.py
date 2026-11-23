@@ -186,8 +186,14 @@ def _load_models(ctx: AppContext) -> None:
 
 
 def _forget_session_audio(storage: Storage, tts: Any, session_id: str) -> int:
-    """Drop cached TTS audio for a session's captions (files keyed by text hash)."""
-    texts = [s.get("bn", "") for s in storage.list_segments(session_id)]
+    """Drop cached TTS audio for a session's captions (files keyed by text hash).
+    Purges cache entries for bn, en, and translated_text fields."""
+    texts = []
+    for s in storage.list_segments(session_id):
+        for field in ("bn", "en", "translated_text"):
+            val = s.get(field, "")
+            if val:
+                texts.append(val)
     return tts.forget_cached(texts)
 
 
@@ -474,8 +480,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if ctx.pipeline.status == "running":
             raise HTTPException(409, "Already running")
         ctx.session_id = session_id
-        if body.hotwords is not None and hasattr(ctx.asr, "cfg"):
-            ctx.asr.cfg.hotwords = body.hotwords.strip()[:300]
         wav_path: Path | None = None
         if body.capture == "wav":
             candidate = body.wav_path or settings.audio.input_wav
@@ -494,7 +498,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 raise HTTPException(503, f"Translation/TTS direction unavailable: {exc}") from exc
 
-        ctx.pipeline.start(session_id, asyncio.get_running_loop())
+        hotwords = body.hotwords.strip()[:300] if body.hotwords else ""
+        ctx.pipeline.start(session_id, asyncio.get_running_loop(), hotwords=hotwords)
         load_errors = {k: v for k, v in ctx.model_status.items() if not v.get("loaded")}
         if body.capture == "mic":
             cap = create_capture(
@@ -819,6 +824,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = storage.get_session_by_code(body.code)
         if not session:
             raise HTTPException(404, "Class code not found or session ended")
+        # Enforce session join TTL
+        ttl_min = settings.server.session_join_ttl_min
+        if ttl_min > 0:
+            age_min = (time.time() - session["created_at"]) / 60.0
+            if age_min > ttl_min:
+                raise HTTPException(410, f"Session expired (TTL {ttl_min} min exceeded)")
         name = " ".join(body.name.split())[:40]
         if not name:
             raise HTTPException(400, "Please enter your name")
