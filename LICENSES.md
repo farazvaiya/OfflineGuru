@@ -22,6 +22,7 @@ application requires a GPL-compatible license for the whole work.
 | httpx | 0.28.1 | BSD | development only (`requirements-dev.txt`): load test and translator comparison scripts |
 | **Optional** NLLB-200-distilled-600M | — | **CC-BY-NC-4.0** | non-commercial only; not downloaded by default |
 | **Optional** PyTorch (prep only) | 2.14.1 | BSD-3 | used once to convert Marian to CTranslate2 |
+| WhisperLiveKit LocalAgreement | — | **Apache-2.0** | adapted for streaming ASR word stabilization (see `guru/realtime.py`) |
 
 ## Asset notices
 
