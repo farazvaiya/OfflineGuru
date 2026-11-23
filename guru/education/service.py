@@ -131,7 +131,7 @@ class EducationService:
         if len(answer) > 2000:
             raise ValueError("Answer too long")
 
-        result = grade(question, answer)
+        result = grade(question, answer, session_id)
         self.storage.save_answer(
             session_id=session_id,
             quiz_id=content["quiz_id"],

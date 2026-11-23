@@ -7,16 +7,41 @@ Design rules (from the project constraints):
   wrong — automated grading of free text is unreliable.
 * Feedback never comments on a student's ability, only on this answer and what to
   review next.
+* Synonym-aware grading expands rubric terms with a bundled science glossary
+  and optional WordNet fallback for general English terms.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from ..translate import normalize_digits
 from .transcript_utils import content_words, format_timestamp
+from ..config import load_settings
+
+# Load bundled science synonyms for offline synonym-aware grading
+_SCIENCE_SYNONYMS_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "glossary" / "science_synonyms.json"
+_SCIENCE_SYNONYMS: dict[str, list[str]] = {}
+if _SCIENCE_SYNONYMS_PATH.is_file():
+    try:
+        _SCIENCE_SYNONYMS = json.loads(_SCIENCE_SYNONYMS_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        _SCIENCE_SYNONYMS = {}
+
+# WordNet integration (optional, offline via bundled nltk_data)
+_WORDNET_AVAILABLE = False
+try:
+    import nltk
+    nltk.data.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "data" / "glossary" / "nltk_data"))
+    from nltk.corpus import wordnet as _wn
+    _WORDNET_AVAILABLE = True
+except Exception:
+    _WORDNET_AVAILABLE = False
 
 
 @dataclass
@@ -108,7 +133,68 @@ def rubric_pairs(question: dict[str, Any]) -> list[tuple[str, str]]:
     return pairs
 
 
-def grade_short(question: dict[str, Any], answer: str) -> Grade:
+@lru_cache(maxsize=1000)
+def _wordnet_synonyms(term: str) -> list[str]:
+    """Get WordNet synonyms for an English term (nouns only)."""
+    if not _WORDNET_AVAILABLE:
+        return []
+    syns = set()
+    for syn in _wn.synsets(term, pos=_wn.NOUN):
+        for lemma in syn.lemmas():
+            name = lemma.name().replace("_", " ")
+            if name.lower() != term.lower():
+                syns.add(name)
+    return list(syns)[:10]
+
+
+def _expand_rubric_terms(pairs: list[tuple[str, str]], session_id: str | None) -> list[tuple[str, str]]:
+    """Expand rubric terms with synonyms from science glossary, WordNet, and session glossary.
+    Returns list of (original_term, expanded_synonym) pairs."""
+    expanded = []
+    session_glossary = {}
+    if session_id:
+        try:
+            from ..storage import Storage
+            from ..config import load_settings
+            settings = load_settings()
+            storage = Storage(settings.resolve(settings.storage.db_path))
+            glossary_entries = storage.get_glossary(session_id)
+            for entry in glossary_entries:
+                src = entry.get("source", "").lower()
+                en_term = entry.get("en", "")
+                bn_term = entry.get("bn", "")
+                if src and en_term:
+                    session_glossary.setdefault(src, []).append(en_term)
+                if src and bn_term:
+                    session_glossary.setdefault(src, []).append(bn_term)
+            storage.close()
+        except Exception:
+            pass
+
+    for en_term, bn_term in pairs:
+        # Always include the original term
+        expanded.append((en_term, en_term))
+        if bn_term:
+            expanded.append((bn_term, bn_term))
+
+        # Science glossary synonyms (English)
+        en_lower = en_term.lower()
+        for syn in _SCIENCE_SYNONYMS.get(en_lower, []):
+            expanded.append((syn, en_term))
+
+        # Session glossary synonyms
+        for syn in session_glossary.get(en_lower, []):
+            expanded.append((syn, en_term))
+
+        # WordNet synonyms (English only, nouns)
+        if en_term and not bn_term:
+            for syn in _wordnet_synonyms(en_term):
+                expanded.append((syn, en_term))
+
+    return expanded
+
+
+def grade_short(question: dict[str, Any], answer: str, session_id: str | None = None) -> Grade:
     """Rubric overlap grading with an explicit uncertainty band.
 
     This is literal string matching, not semantic understanding: an answer hits
@@ -121,6 +207,9 @@ def grade_short(question: dict[str, Any], answer: str) -> Grade:
     answer_stems = set(_stem_tokens(text))
     pairs = rubric_pairs(question)
     ts = format_timestamp(question.get("evidence", {}).get("start_s", 0))
+
+    # Expand rubric terms with synonyms (science glossary + WordNet + session glossary)
+    expanded_pairs = _expand_rubric_terms(pairs, session_id)
 
     if not words:
         return Grade(
@@ -149,32 +238,53 @@ def grade_short(question: dict[str, Any], answer: str) -> Grade:
         parts = _stem_tokens(term)
         return bool(parts) and all(p in answer_stems for p in parts)
 
-    for en_term, bn_term in pairs:
-        en_hit = _hits(_norm(en_term))
-        bn_hit = _hits(_norm(bn_term))
-        if en_hit or bn_hit:
-            # Report the language the answer actually used, so a teacher reading
-            # the file sees the term that matched, not its translation.
-            matched.append(en_term if en_hit else (bn_term or en_term))
-        else:
-            if en_term:
-                missed_en.append(en_term)
-            if bn_term:
-                missed_bn.append(bn_term)
+    # Track which original rubric terms have been matched
+    matched_original_terms = set()
+    for original_en, original_bn in pairs:
+        term_matched = False
+        # Check all expanded synonyms for this original term
+        for exp_en, exp_bn in expanded_pairs:
+            if exp_bn == original_bn and exp_en == original_en:
+                # This is the original term itself
+                en_hit = _hits(_norm(exp_en))
+                bn_hit = _hits(_norm(exp_bn))
+                if en_hit or bn_hit:
+                    matched_original_terms.add(original_en if en_hit else (original_bn or original_en))
+                    term_matched = True
+                    break
+            elif exp_en != original_en or exp_bn != original_bn:
+                # This is a synonym - check if it matches
+                en_hit = _hits(_norm(exp_en))
+                bn_hit = _hits(_norm(exp_bn))
+                if en_hit or bn_hit:
+                    matched_original_terms.add(original_en if en_hit else (original_bn or original_en))
+                    term_matched = True
+                    break
+        if not term_matched:
+            if original_en:
+                missed_en.append(original_en)
+            if original_bn:
+                missed_bn.append(original_bn)
+
+    matched = list(matched_original_terms)
     ratio = len(matched) / max(1, len(pairs))
-    # Very short answers cannot be judged reliably even if a keyword matched.
+    # Very short answers cannot be judged reliably even if a keyword matched,
+    # EXCEPT when the ratio indicates a clear match (>= 0.7).
     too_short = len(words) < 3
     # A Bangla answer to a quiz generated before Bangla rubrics existed cannot be
     # judged by string matching at all: ask the teacher instead of marking it wrong.
     unjudgeable = bool(_BANGLA.search(answer)) and not any(b for _e, b in pairs)
 
-    if too_short or (unjudgeable and not matched):
-        # Too little evidence to judge either way: never mark this wrong.
-        is_correct, needs_review = None, True
-    elif ratio >= 0.7:
+    if ratio >= 0.7:
         is_correct, needs_review = True, False
+    elif unjudgeable:
+        # Bangla answer without Bangla rubric: never mark wrong, always review
+        is_correct, needs_review = None, True
     elif ratio < 0.35:
         is_correct, needs_review = False, False
+    elif too_short or not matched:
+        # Too little evidence to judge either way: never mark this wrong.
+        is_correct, needs_review = None, True
     else:
         is_correct, needs_review = None, True
 
@@ -210,10 +320,10 @@ def grade_short(question: dict[str, Any], answer: str) -> Grade:
 _BANGLA = re.compile(r"[\u0980-\u09FF]")
 
 
-def grade(question: dict[str, Any], answer: str) -> Grade:
+def grade(question: dict[str, Any], answer: str, session_id: str | None = None) -> Grade:
     if question.get("type") == "mcq":
         return grade_mcq(question, answer)
-    return grade_short(question, answer)
+    return grade_short(question, answer, session_id)
 
 
 def study_recommendations(topic_stats: list[dict[str, Any]], min_attempts: int = 3) -> list[dict[str, Any]]:
