@@ -414,6 +414,30 @@ $("genQuizBtn").onclick = async () => {
   } catch (e) { toast(e.message); } finally { $("genQuizBtn").disabled = false; }
 };
 
+$("genSummaryFromDocsBtn").onclick = async () => {
+  $("genSummaryFromDocsBtn").disabled = true;
+  try {
+    await api(`/api/teacher/session/${T.sessionId}/summary`, {
+      method: "POST",
+      body: JSON.stringify({ use_documents: true }),
+    });
+    await loadMaterials();
+    toast("ডক্স থেকে সারসংক্ষেপ তৈরি হয়েছে");
+  } catch (e) { toast(e.message); } finally { $("genSummaryFromDocsBtn").disabled = false; }
+};
+
+$("genQuizFromDocsBtn").onclick = async () => {
+  $("genQuizFromDocsBtn").disabled = true;
+  try {
+    await api(`/api/teacher/session/${T.sessionId}/quiz`, {
+      method: "POST",
+      body: JSON.stringify({ count: Number($("quizCount").value), include_short: true, use_documents: true }),
+    });
+    await loadMaterials();
+    toast("ডক্স থেকে কুইজ তৈরি হয়েছে");
+  } catch (e) { toast(e.message); } finally { $("genQuizFromDocsBtn").disabled = false; }
+};
+
 async function approve(kind) {
   try {
     await api(`/api/teacher/session/${T.sessionId}/materials/${kind}`, {

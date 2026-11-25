@@ -118,6 +118,10 @@ class GenerateQuizBody(BaseModel):
     use_documents: bool = True
 
 
+class GenerateSummaryBody(BaseModel):
+    use_documents: bool = True
+
+
 class MaterialBody(BaseModel):
     status: str | None = Field(default=None, pattern="^(draft|approved|archived)$")
     content: dict[str, Any] | None = None
@@ -624,10 +628,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"segment": _public_segment(updated)}
 
     @app.post("/api/teacher/session/{session_id}/summary")
-    async def generate_summary(session_id: str,
+    async def generate_summary(session_id: str, body: GenerateSummaryBody = None,
                                 x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
         teacher_session(session_id, x_teacher_token)
-        summary = await asyncio.to_thread(ctx.education.generate_summary, session_id, False)
+        use_docs = body.use_documents if body else True
+        summary = await asyncio.to_thread(ctx.education.generate_summary, session_id, False, use_docs)
         return {"material": _material_meta(storage.get_material(session_id, "summary")),
                 "content": summary}
 

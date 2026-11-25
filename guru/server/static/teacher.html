@@ -120,6 +120,7 @@
           <h2 style="margin:0">সারসংক্ষেপ</h2>
           <div class="row">
             <button class="ghost small" id="genSummaryBtn">নতুন করে তৈরি করুন</button>
+            <button class="ghost small" id="genSummaryFromDocsBtn">📄 ডক্স থেকে তৈরি</button>
             <button class="primary small" id="approveSummaryBtn" disabled>অনুমোদন দিন</button>
           </div>
         </div>
@@ -131,7 +132,8 @@
           <h2 style="margin:0">কুইজ</h2>
           <div class="row">
             <select id="quizCount" style="width:auto"><option>3</option><option selected>5</option><option>8</option></select>
-            <button class="ghost small" id="genQuizBtn">তৈরি করুন</button>
+            <button class="ghost small" id="genQuizBtn">তैयারি করুন</button>
+            <button class="ghost small" id="genQuizFromDocsBtn">📄 ডক্স থেকে তৈরি</button>
             <button class="primary small" id="approveQuizBtn" disabled>অনুমোদন দিন</button>
           </div>
         </div>
@@ -149,7 +151,7 @@
         ফাইল শুধু আপনার ল্যাপটপে থাকে — কোনো ইন্টারনেট বা ক্লাউডে যায় না।
       </p>
       <div class="row">
-        <input type="file" id="docInput" accept=".pdf,.pptx,.txt,.md" style="max-width:300px">
+        <input type="file" id="docInput" accept=".pdf,.pptx,.docx,.txt,.md" style="max-width:300px">
         <button class="ghost small" id="docUploadBtn">আপলোড করুন</button>
       </div>
       <div id="docBox" class="muted" style="margin-top:.6rem">এখনো কোনো উপকরণ নেই।</div>
