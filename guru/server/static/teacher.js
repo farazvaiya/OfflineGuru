@@ -507,6 +507,11 @@ async function uploadDocument() {
     toast(data.duplicate
       ? "এই ফাইল আগেই যুক্ত হয়েছে"
       : `${data.document.name}: ${data.document.pages} পৃষ্ঠা যুক্ত হয়েছে`);
+    if (data.bilingual_truncated) {
+      const warnBox = $("bilingualWarnBox");
+      warnBox.textContent = "⚠ কিছু অংশের বাংলা অনুবাদ বাজেটের কারণে বাকি रह गया। সারসংক্ষেপ ও কুইজ এখনো কাজ করবে কিন্তু ইংরেজি অংশ বাংলায় অনুবাদ করা হয়নি।";
+      warnBox.style.display = "block";
+    }
     input.value = "";
     await loadDocuments();
   } catch (e) {
