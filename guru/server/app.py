@@ -78,8 +78,7 @@ class AppContext:
     pipeline: ClassroomPipeline
     education: EducationService
     session_id: str | None = None
-    from .audio_backends import AudioCapture
-    capture: AudioCapture | None = None
+    capture: Any | None = None  # AudioCapture from guru.audio_backends
     wav_task: asyncio.Task | None = None
     model_status: dict[str, Any] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
