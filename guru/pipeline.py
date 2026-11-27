@@ -55,6 +55,7 @@ from .realtime import (
     SpeechWindow,
 )
 from .storage import Storage
+from .translate import GlossaryPostProcessor
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +138,7 @@ class ClassroomPipeline:
         self._language_router = TurnLanguageRouter("en")
         self._auto_language: str | None = None
         self._auto_probed_at = 0.0
+        self._glossary_processor: GlossaryPostProcessor | None = None
 
     # -- lifecycle -------------------------------------------------------
     def _new_segmenter(self) -> Segmenter:
@@ -151,6 +153,25 @@ class ClassroomPipeline:
 
     def configure_languages(self, source_language: str) -> None:
         self._language_router = TurnLanguageRouter(source_language)
+
+    def _build_hotwords(self, explicit_hotwords: str) -> str:
+        """Build combined hotwords string from explicit input and glossary terms.
+
+        Glossary source terms are added to bias ASR toward correct recognition
+        of domain vocabulary (e.g., 'sunlight' -> 'সূর্যাস্ত', 'respiration' -> 'পুনর্বাসন').
+        """
+        parts = []
+        if explicit_hotwords:
+            parts.append(explicit_hotwords.strip())
+        if self.settings.translate.glossary_enabled and self.session_id:
+            glossary = self.storage.get_glossary(self.session_id)
+            for entry in glossary:
+                source = entry.get("source", "").strip()
+                if source:
+                    parts.append(source)
+        combined = ", ".join(parts)
+        # ASR hotwords have a practical limit; truncate to 300 chars
+        return combined[:300]
 
     def prepare_direction(self) -> None:
         source, target = self._language_router.source_language, self._language_router.target_language
@@ -228,9 +249,19 @@ class ClassroomPipeline:
         self.session_id = session_id
         session = self.storage.get_session(session_id) or {}
         self.configure_languages(session.get("source_lang", "en"))
+        
+        # Build combined hotwords: explicit hotwords + glossary terms
+        combined_hotwords = self._build_hotwords(hotwords)
         # Apply hotwords for this session (scoped, not global)
-        if hasattr(self.asr, "cfg") and hotwords:
-            self.asr.cfg.hotwords = hotwords.strip()[:300]
+        if hasattr(self.asr, "cfg") and combined_hotwords:
+            self.asr.cfg.hotwords = combined_hotwords
+        
+        # Initialize glossary post-processor for post-translation correction
+        if self.settings.translate.glossary_enabled:
+            self._glossary_processor = GlossaryPostProcessor(self.storage, session_id)
+        else:
+            self._glossary_processor = None
+
         self.loop = loop
         self._segmenter = self._new_segmenter()
         # A custom ASR adapter that cannot emit word timestamps falls back to
@@ -774,7 +805,7 @@ class ClassroomPipeline:
             self._send(self._tts_q, None)
 
     def _enrich(self, job: dict[str, Any]) -> None:
-        """Translate, publish the caption immediately, then hand off to TTS."""
+        """Translate, apply glossary corrections, publish the caption, then hand off to TTS."""
         seg = job["segment"]
         try:
             source_language = job.get("source_language", seg.get("source_language", "en"))
@@ -803,14 +834,19 @@ class ClassroomPipeline:
             })
             return
 
+        # Apply glossary post-translation correction
+        corrected_text = translation.text
+        if self._glossary_processor is not None:
+            corrected_text = self._glossary_processor.process(translation.text, target_language)
+
         e2e_ms = (time.perf_counter() - job["finalized_at"]) * 1000
-        audio_status = "pending" if (self.settings.tts.enabled and translation.text) else "disabled"
+        audio_status = "pending" if (self.settings.tts.enabled and corrected_text) else "disabled"
         # Caption and its timing land in one UPDATE, so one commit per segment.
         self.storage.update_segment(
             seg["id"],
-            en=translation.text if target_language == "en" else seg.get("en", ""),
-            bn=translation.text if target_language == "bn" else seg.get("bn", ""),
-            translated_text=translation.text,
+            en=corrected_text if target_language == "en" else seg.get("en", ""),
+            bn=corrected_text if target_language == "bn" else seg.get("bn", ""),
+            translated_text=corrected_text,
             source_language=source_language,
             target_language=target_language,
             source_text=source_text,
@@ -833,7 +869,24 @@ class ClassroomPipeline:
             )
             self._metrics([("first_caption_ms", self.stats.first_caption_ms)])
 
-        payload = self._segment_payload(seg, translation, e2e_ms, job["finalized_at"],
+        # Create a simple object with corrected text for payload
+        class CorrectedTranslation:
+            def __init__(self, text, latency_ms, numbers_preserved, missing_numbers, skipped):
+                self.text = text
+                self.latency_ms = latency_ms
+                self.numbers_preserved = numbers_preserved
+                self.missing_numbers = missing_numbers
+                self.skipped = skipped
+        
+        corrected_translation = CorrectedTranslation(
+            corrected_text,
+            translation.latency_ms,
+            translation.numbers_preserved,
+            translation.missing_numbers,
+            translation.skipped,
+        )
+        
+        payload = self._segment_payload(seg, corrected_translation, e2e_ms, job["finalized_at"],
                                         source_text=source_text,
                                         source_language=source_language,
                                         target_language=target_language)
@@ -841,12 +894,12 @@ class ClassroomPipeline:
         self.stats.segments_translated += 1
         self._publish({"type": "segment", "session_id": self.session_id, "segment": payload})
 
-        if self.settings.tts.enabled and translation.text:
+        if self.settings.tts.enabled and corrected_text:
             # Bounded backpressure stays on enrichment, never capture or ASR.
             self._tts_q.put(
                 {
                     "segment_id": seg["id"],
-                    "text": translation.text,
+                    "text": corrected_text,
                     "target_language": target_language,
                     "seq": seg["seq"],
                     "finalized_at": job["finalized_at"],
@@ -997,6 +1050,65 @@ class ClassroomPipeline:
             )
         except RuntimeError:  # loop closed during shutdown
             pass
+
+    def apply_batch_glossary_correction(self) -> int:
+        """Apply glossary corrections to all existing segments in the session.
+
+        Called when teacher updates the glossary mid-session. Re-translates
+        (or corrects) all existing segments' translated_text using the current
+        glossary. Returns number of segments updated.
+        """
+        if not self.session_id or self._glossary_processor is None:
+            return 0
+        
+        # Reload glossary in case it was updated
+        self._glossary_processor.reload()
+        
+        segments = self.storage.list_segments(self.session_id)
+        updated = 0
+        for seg in segments:
+            source_language = seg.get("source_language", "en")
+            target_language = seg.get("target_language", "bn")
+            translated_text = seg.get("translated_text", "")
+            if not translated_text:
+                continue
+            
+            corrected = self._glossary_processor.process(translated_text, target_language)
+            if corrected != translated_text:
+                self.storage.update_segment(
+                    seg["id"],
+                    en=corrected if target_language == "en" else seg.get("en", ""),
+                    bn=corrected if target_language == "bn" else seg.get("bn", ""),
+                    translated_text=corrected,
+                )
+                # Publish update to connected clients
+                self._publish({
+                    "type": "segment.updated",
+                    "session_id": self.session_id,
+                    "segment": {
+                        "id": seg["id"],
+                        "seq": seg["seq"],
+                        "en": corrected if target_language == "en" else seg.get("en", ""),
+                        "bn": corrected if target_language == "bn" else seg.get("bn", ""),
+                        "translated_text": corrected,
+                        "source_language": source_language,
+                        "target_language": target_language,
+                        "audio_status": seg.get("audio_status", "pending"),
+                        "segment_status": "final",
+                    },
+                })
+                updated += 1
+        return updated
+
+    def reload_glossary(self) -> None:
+        """Reload glossary post-processor (call after teacher updates glossary)."""
+        if self._glossary_processor is not None:
+            self._glossary_processor.reload()
+            # Also update ASR hotwords
+            if hasattr(self.asr, "cfg"):
+                combined = self._build_hotwords("")
+                if combined:
+                    self.asr.cfg.hotwords = combined
 
     def _metrics(self, items: list[tuple[str, float]]) -> None:
         """Write a stage's metrics in one transaction; never breaks class.

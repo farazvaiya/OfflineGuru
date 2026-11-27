@@ -127,6 +127,10 @@ class MaterialBody(BaseModel):
     content: dict[str, Any] | None = None
 
 
+class GlossaryBody(BaseModel):
+    entries: list[dict[str, str]] = Field(default_factory=list)
+
+
 class OverrideBody(BaseModel):
     is_correct: bool
 
@@ -507,11 +511,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ctx.pipeline.start(session_id, asyncio.get_running_loop(), hotwords=hotwords)
         load_errors = {k: v for k, v in ctx.model_status.items() if not v.get("loaded")}
         if body.capture == "mic":
-            cap = create_capture(
+            base_cap = create_capture(
                 device=settings.audio.device,
                 sample_rate=settings.audio.sample_rate,
                 backend=settings.audio.backend,
             )
+            # Wrap in PushToTalkCapture if mic_mode is push_to_talk
+            mic_mode = getattr(settings.audio, "mic_mode", "hands_free")
+            if mic_mode == "push_to_talk":
+                from ..audio import PushToTalkCapture
+                cap = PushToTalkCapture(base_cap)
+            else:
+                cap = base_cap
             cap.start(ctx.pipeline.submit_audio)
             ctx.capture = cap
         elif body.capture == "wav":
@@ -552,6 +563,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             log.exception("final summary generation failed")
         return {"pipeline": ctx.pipeline.health(), "session": storage.get_session(session_id)}
+
+    @app.post("/api/teacher/session/{session_id}/mic/press")
+    async def mic_press(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Activate push-to-talk microphone (teacher presses button)."""
+        teacher_session(session_id, x_teacher_token)
+        if ctx.capture is None:
+            raise HTTPException(400, "No active capture")
+        if not hasattr(ctx.capture, "press"):
+            raise HTTPException(400, "Push-to-talk not enabled (mic_mode != push_to_talk)")
+        ctx.capture.press()
+        return {"status": "pressed", "active": True}
+
+    @app.post("/api/teacher/session/{session_id}/mic/release")
+    async def mic_release(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Deactivate push-to-talk microphone (teacher releases button)."""
+        teacher_session(session_id, x_teacher_token)
+        if ctx.capture is None:
+            raise HTTPException(400, "No active capture")
+        if not hasattr(ctx.capture, "release"):
+            raise HTTPException(400, "Push-to-talk not enabled (mic_mode != push_to_talk)")
+        ctx.capture.release()
+        return {"status": "released", "active": False}
 
     @app.post("/api/teacher/session/{session_id}/end")
     async def end_session(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
@@ -620,7 +653,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif target_lang == "bn":
                 update_fields["translated_text"] = body.bn
         storage.update_segment(segment_id, **update_fields)
+        
+        # Apply glossary corrections to the edited segment
         updated = storage.get_segment(segment_id) or seg
+        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == seg["session_id"]:
+            if ctx.pipeline._glossary_processor is not None:
+                translated_text = updated.get("translated_text", "")
+                if translated_text:
+                    corrected = ctx.pipeline._glossary_processor.process(translated_text, target_lang)
+                    if corrected != translated_text:
+                        storage.update_segment(
+                            segment_id,
+                            en=corrected if target_lang == "en" else updated.get("en", ""),
+                            bn=corrected if target_lang == "bn" else updated.get("bn", ""),
+                            translated_text=corrected,
+                        )
+                        updated = storage.get_segment(segment_id) or updated
+        
         ctx.bus.publish(
             {"type": "segment.updated", "session_id": seg["session_id"], "segment": _public_segment(updated)},
             session_id=seg["session_id"],
@@ -673,6 +722,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ctx.bus.publish({"type": "materials.updated", "session_id": session_id, "kind": kind,
                          "status": material["status"]}, session_id=session_id)
         return material
+
+    # ------------------------------------------------------------------
+    # glossary (F1: Domain Glossary Override)
+    # ------------------------------------------------------------------
+    @app.get("/api/teacher/session/{session_id}/glossary")
+    async def get_glossary(session_id: str,
+                            x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        glossary = storage.get_glossary(session_id)
+        return {"entries": glossary}
+
+    @app.post("/api/teacher/session/{session_id}/glossary")
+    async def create_glossary(session_id: str, body: GlossaryBody,
+                               x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        mid = storage.upsert_glossary(session_id, body.entries)
+        # Reload pipeline glossary processor and update ASR hotwords
+        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == session_id:
+            await asyncio.to_thread(ctx.pipeline.reload_glossary)
+            updated = await asyncio.to_thread(ctx.pipeline.apply_batch_glossary_correction)
+            return {"material_id": mid, "entries": body.entries, "segments_updated": updated}
+        return {"material_id": mid, "entries": body.entries, "segments_updated": 0}
+
+    @app.patch("/api/teacher/session/{session_id}/glossary")
+    async def update_glossary(session_id: str, body: GlossaryBody,
+                               x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        mid = storage.upsert_glossary(session_id, body.entries)
+        # Reload pipeline glossary processor and update ASR hotwords
+        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == session_id:
+            await asyncio.to_thread(ctx.pipeline.reload_glossary)
+            updated = await asyncio.to_thread(ctx.pipeline.apply_batch_glossary_correction)
+            return {"material_id": mid, "entries": body.entries, "segments_updated": updated}
+        return {"material_id": mid, "entries": body.entries, "segments_updated": 0}
 
     # ------------------------------------------------------------------
     # teaching documents (Phase 4: local ingestion + retrieval)

@@ -35,6 +35,21 @@ from .audio_backends import (
     create_capture,  # noqa: F401
 )
 
+__all__ = [
+    "AudioCapture",
+    "SoundDeviceCapture",
+    "AreCapture",
+    "create_capture",
+    "PushToTalkCapture",
+    "Segment",
+    "Segmenter",
+    "WavSource",
+    "MicCapture",
+    "SAMPLE_RATE",
+    "FRAME_MS",
+    "FRAME_SAMPLES",
+]
+
 
 @dataclass
 class Segment:
@@ -182,6 +197,52 @@ class Segmenter:
         if not self._in_speech or not self._frames:
             return None
         return np.concatenate(self._frames)
+
+
+class PushToTalkCapture:
+    """Wrapper for push-to-talk microphone mode.
+
+    In push-to-talk mode, audio is only forwarded to the pipeline when the
+    teacher holds a button/key. This class wraps any AudioCapture backend
+    and gates the audio flow based on an external trigger.
+    """
+
+    def __init__(self, backend: AudioCapture) -> None:
+        self._backend = backend
+        self._active = False
+        self._callback: Callable[[np.ndarray], None] | None = None
+        self._lock = threading.Lock()
+
+    def start(self, callback: Callable[[np.ndarray], None]) -> None:
+        """Start the underlying capture but don't forward audio until pressed."""
+        self._callback = callback
+        self._backend.start(self._internal_callback)
+
+    def _internal_callback(self, audio: np.ndarray) -> None:
+        """Internal callback that gates audio based on push-to-talk state."""
+        if self._active and self._callback is not None:
+            self._callback(audio)
+
+    def press(self) -> None:
+        """Start forwarding audio (teacher presses push-to-talk button)."""
+        with self._lock:
+            self._active = True
+
+    def release(self) -> None:
+        """Stop forwarding audio (teacher releases push-to-talk button)."""
+        with self._lock:
+            self._active = False
+
+    def stop(self) -> None:
+        """Stop the underlying capture."""
+        self._backend.stop()
+
+    def is_running(self) -> bool:
+        return self._backend.is_running()
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
 
 
 class WavSource:

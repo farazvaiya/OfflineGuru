@@ -7,6 +7,7 @@ strong enough. A single provisional chunk can never flip the route.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from typing import Any
@@ -14,6 +15,8 @@ from typing import Any
 from .config import Settings
 from .translate import MarianTranslator, NllbTranslator, PassthroughTranslator
 from .tts import NullTts, PiperTts
+
+log = logging.getLogger(__name__)
 
 _BENGALI = re.compile(r"[\u0980-\u09FF]")
 _LATIN = re.compile(r"[A-Za-z]")
@@ -110,12 +113,113 @@ class TurnLanguageRouter:
         return {"source_language": self.source_language, "target_language": self.target_language}
 
 
-class BidirectionalTranslator:
-    """Lazy, offline directional Marian/OPUS models, each loaded at most once."""
+class LanguagePairRegistry:
+    """Extensible registry of supported language pairs with model paths.
+
+    Supports graceful fallback when local model packs are missing.
+    Each pair defines: source_lang, target_lang, model_dir, tokenizer_dir, backend.
+    """
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self.backend = (settings.translate.backend or "marian").lower()
+        self.cfg = settings.translate
+        self.backend = (self.cfg.backend or "marian").lower()
+        self._pairs: dict[tuple[str, str], dict] = {}
+        self._register_default_pairs()
+
+    def _register_default_pairs(self) -> None:
+        """Register the default EN↔BN pairs."""
+        # EN → BN (Marian)
+        self.register_pair(
+            source="en",
+            target="bn",
+            model_dir=self.cfg.model_dir,
+            tokenizer_dir=getattr(self.cfg, "tokenizer_dir", None),
+            backend="marian",
+        )
+        # BN → EN (OPUS-MT / Marian)
+        self.register_pair(
+            source="bn",
+            target="en",
+            model_dir=self.cfg.bn_en_model_dir,
+            tokenizer_dir=self.cfg.bn_en_tokenizer_dir,
+            backend="marian",
+        )
+        # NLLB pairs (if NLLB backend)
+        if self.backend == "nllb":
+            self.register_pair(
+                source="en",
+                target="bn",
+                model_dir=self.cfg.nllb_model_dir,
+                tokenizer_dir=self.cfg.nllb_tokenizer_dir,
+                backend="nllb",
+                nllb_src_lang="eng_Latn",
+                nllb_tgt_lang="ben_Beng",
+            )
+            self.register_pair(
+                source="bn",
+                target="en",
+                model_dir=self.cfg.nllb_model_dir,
+                tokenizer_dir=self.cfg.nllb_tokenizer_dir,
+                backend="nllb",
+                nllb_src_lang="ben_Beng",
+                nllb_tgt_lang="eng_Latn",
+            )
+
+    def register_pair(self, source: str, target: str, model_dir: str,
+                      tokenizer_dir: str | None = None, backend: str = "marian",
+                      **extra) -> None:
+        """Register a language pair with its model configuration."""
+        self._pairs[(source, target)] = {
+            "source": source,
+            "target": target,
+            "model_dir": model_dir,
+            "tokenizer_dir": tokenizer_dir,
+            "backend": backend,
+            **extra,
+        }
+
+    def get_pair_config(self, source: str, target: str) -> dict | None:
+        """Get configuration for a language pair."""
+        return self._pairs.get((source, target))
+
+    def list_supported_pairs(self) -> list[tuple[str, str]]:
+        """List all registered language pairs."""
+        return list(self._pairs.keys())
+
+    def is_pair_available(self, source: str, target: str) -> bool:
+        """Check if a language pair has its model available locally."""
+        if not self.settings.translate.enabled:
+            return True
+        pair = self._pairs.get((source, target))
+        if not pair:
+            return False
+        model_dir = self.settings.resolve(pair["model_dir"])
+        return bool(model_dir and (model_dir / "model.bin").is_file())
+
+    def get_fallback_pair(self, source: str, target: str) -> tuple[str, str] | None:
+        """Get fallback pair when primary is unavailable (e.g., reverse direction)."""
+        # For now, no automatic fallback between EN↔BN; could be extended
+        # to fall back to NLLB if Marian missing, or vice versa
+        if self.backend == "marian" and not self.is_pair_available(source, target):
+            # Check if NLLB pair is registered and available
+            nllb_key = (source, target)
+            if nllb_key in self._pairs and self._pairs[nllb_key].get("backend") == "nllb":
+                if self.is_pair_available(source, target):
+                    return (source, target)
+        return None
+
+
+class BidirectionalTranslator:
+    """Lazy, offline directional Marian/OPUS models, each loaded at most once.
+
+    Uses LanguagePairRegistry for extensible multi-language pair support
+    with graceful fallback for missing local packs.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.registry = LanguagePairRegistry(settings)
         self._models: dict[tuple[str, str], Any] = {}
         self._lock = threading.RLock()
 
@@ -123,33 +227,37 @@ class BidirectionalTranslator:
     def available(self) -> bool:
         if not self.settings.translate.enabled:
             return True
-        if self.backend == "nllb":
-            model = self.settings.resolve(self.settings.translate.nllb_model_dir)
-            return bool(model and (model / "model.bin").is_file())
-        en_bn = self.settings.resolve(self.settings.translate.model_dir)
-        bn_en = self.settings.resolve(self.settings.translate.bn_en_model_dir)
-        return bool((en_bn and (en_bn / "model.bin").is_file()) or
-                    (bn_en and (bn_en / "model.bin").is_file()))
+        # At least one registered pair must be available
+        for pair in self.registry.list_supported_pairs():
+            if self.registry.is_pair_available(*pair):
+                return True
+        return False
 
     def _build(self, source: str, target: str) -> Any:
         if not self.settings.translate.enabled:
             return PassthroughTranslator()
-        cfg = self.settings.translate
-        if self.backend == "nllb":
+
+        pair_config = self.registry.get_pair_config(source, target)
+        if not pair_config:
+            raise ValueError(f"unsupported translation direction: {source}->{target}")
+
+        backend = pair_config.get("backend", "marian")
+        if backend == "nllb":
             import copy
             settings = copy.copy(self.settings)
-            settings.translate = copy.copy(cfg)
-            settings.translate.nllb_src_lang = "ben_Beng" if source == "bn" else "eng_Latn"
-            settings.translate.nllb_tgt_lang = "eng_Latn" if target == "en" else "ben_Beng"
+            settings.translate = copy.copy(self.cfg)
+            settings.translate.nllb_src_lang = pair_config.get("nllb_src_lang", "eng_Latn")
+            settings.translate.nllb_tgt_lang = pair_config.get("nllb_tgt_lang", "ben_Beng")
             return NllbTranslator(settings)
-        model_dir = cfg.model_dir if (source, target) == ("en", "bn") else cfg.bn_en_model_dir
+
+        model_dir = pair_config["model_dir"]
+        tokenizer_dir = pair_config.get("tokenizer_dir")
         if (source, target) == ("bn", "en"):
             import copy
-
             settings = copy.copy(self.settings)
-            settings.translate = copy.copy(cfg)
+            settings.translate = copy.copy(self.cfg)
             settings.translate.model_dir = model_dir
-            settings.translate.tokenizer_dir = cfg.bn_en_tokenizer_dir
+            settings.translate.tokenizer_dir = tokenizer_dir
             return MarianTranslator(settings, model_dir=model_dir,
                                     source_language=source, target_language=target)
         return MarianTranslator(self.settings, model_dir=model_dir,
@@ -168,13 +276,22 @@ class BidirectionalTranslator:
         return None
 
     def translate_for(self, text: str, source: str, target: str):
-        if (source, target) not in {("en", "bn"), ("bn", "en")}:
-            raise ValueError(f"unsupported translation direction: {source}->{target}")
         key = (source, target)
+        # Try primary pair
+        if not self.registry.is_pair_available(source, target):
+            # Try fallback
+            fallback = self.registry.get_fallback_pair(source, target)
+            if fallback:
+                key = fallback
+                log.warning("Translation fallback: %s->%s -> %s->%s",
+                           source, target, fallback[0], fallback[1])
+            else:
+                raise ValueError(f"translation direction unavailable: {source}->{target} (no local model)")
+
         with self._lock:
             model = self._models.get(key)
             if model is None:
-                model = self._build(source, target)
+                model = self._build(*key)
                 self._models[key] = model
         return model.translate(text)
 
@@ -182,11 +299,18 @@ class BidirectionalTranslator:
         return self.translate_for(text, "en", "bn")
 
     def translate_batch(self, texts: list[str], beam_size: int | None = None):
+        # Default to EN→BN for batch operations
+        key = ("en", "bn")
+        if not self.registry.is_pair_available(*key):
+            fallback = self.registry.get_fallback_pair(*key)
+            if fallback:
+                key = fallback
+
         with self._lock:
-            model = self._models.get(("en", "bn"))
+            model = self._models.get(key)
             if model is None:
-                model = self._build("en", "bn")
-                self._models[("en", "bn")] = model
+                model = self._build(*key)
+                self._models[key] = model
         return model.translate_batch(texts, beam_size=beam_size)
 
 
