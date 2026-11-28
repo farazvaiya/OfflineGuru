@@ -41,6 +41,8 @@ from ..bus import EventBus
 from ..config import Settings, load_settings
 from ..education.documents import MAX_BYTES, Chunk, DocumentError, chunk_pages, extract_pages
 from ..education.service import EducationService
+from ..education.exam import ExamError, extract_exam_pages
+from .exam_endpoints import register_exam_endpoints
 from ..logsafe import install_log_redaction
 from ..pipeline import ClassroomPipeline
 from ..storage import Storage
@@ -78,8 +80,7 @@ class AppContext:
     pipeline: ClassroomPipeline
     education: EducationService
     session_id: str | None = None
-    from .audio_backends import AudioCapture
-    capture: AudioCapture | None = None
+    capture: Any | None = None  # AudioCapture imported lazily in create_app
     wav_task: asyncio.Task | None = None
     model_status: dict[str, Any] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
@@ -139,6 +140,27 @@ class JoinBody(BaseModel):
 class AnswerBody(BaseModel):
     question_id: str = Field(min_length=1, max_length=40)
     answer: str = Field(max_length=2000)
+
+
+class ExamPaperUploadBody(BaseModel):
+    filename: str = Field(min_length=1, max_length=120)
+
+
+class CreateExamBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    duration_min: int = Field(ge=1, le=480)
+    paper_id: str = Field(min_length=1, max_length=40)
+
+
+class StartExamBody(BaseModel):
+    pass
+
+
+class SubmitExamAnswerBody(BaseModel):
+    exam_id: str = Field(min_length=1, max_length=40)
+    question_id: str = Field(min_length=1, max_length=40)
+    answer: str = Field(max_length=2000)
+    student_online: bool = Field(default=False)
 
 
 def _configure_logging(data_dir: Path) -> None:
@@ -955,6 +977,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await _pump(ws, sub, settings.server.heartbeat_s)
         finally:
             ctx.bus.unsubscribe(sub)
+
+    # Register exam endpoints
+    register_exam_endpoints(
+        app,
+        settings,
+        storage,
+        ctx,
+        current_network,
+        teacher_session,
+        student_ctx,
+    )
 
     app.state.ctx = ctx
     return app
