@@ -375,11 +375,8 @@ def _registered_routes() -> set[str]:
 
 
 def _js_exam_paths() -> list[str]:
-    paths: list[str] = []
-    for source in (TEACHER_JS, STUDENT_JS):
-        for match in re.findall(r"[\"'`](/api/[^\"'`]*?/exam[^\"'`]*)[\"'`]", source):
-            paths.append(match)
-    return paths
+    pattern = re.compile(r"[\"'`](/api/[^\"'`]*?/exam[^\"'`]*)[\"'`]")
+    return [match for source in (TEACHER_JS, STUDENT_JS) for match in pattern.findall(source)]
 
 
 def _expand_js_path(path: str) -> list[str]:
