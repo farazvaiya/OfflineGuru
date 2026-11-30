@@ -11,6 +11,12 @@ const T = {
   summary: null,
   quiz: null,
   healthTimer: null,
+  examPaper: null,
+  exams: [],
+  latencyMs: 0,
+  studentCount: 0,
+  pipelineStatus: "idle",
+  translatedCount: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -121,6 +127,8 @@ async function loadRoom() {
     await loadSegments();
     await loadMaterials();
     await loadDocuments();
+    await loadExams();
+    await loadExamPaper();
     startHealthPolling();
     return true;
   } catch (err) {
@@ -142,7 +150,35 @@ function updateControls(status, latencyMs, studentCount) {
   // Use new badge system with latency and student count
   const latency = latencyMs || 0;
   const students = studentCount || 0;
+  T.latencyMs = latency;
+  T.studentCount = students;
+  T.pipelineStatus = status || "idle";
   updateStatusBadge(status, latency, students);
+  renderLiveMetrics(status, latency, students);
+}
+
+function renderLiveMetrics(status, latencyMs, studentCount) {
+  const box = $("liveMetrics");
+  if (!box) return;
+  box.replaceChildren();
+  const values = [
+    ["সময় বিলম্ব", latencyMs ? `${(latencyMs / 1000).toFixed(1)}s` : "—", "ই-টু-ই"],
+    ["অংশ", String(T.segments.size), "লাইভ ট্রান্সক্রিপ্ট"],
+    ["অনূদিত অংশ", String(T.translatedCount || 0), "সম্পূর্ণ"],
+    ["শিক্ষার্থী", String(studentCount || 0), "যুক্ত"],
+    ["পাইপলাইন", status || "idle", "অবস্থা"],
+  ];
+  values.forEach(([label, value, hint]) => {
+    const card = document.createElement("div");
+    card.className = "metric";
+    const b = document.createElement("b");
+    b.textContent = value;
+    const s = document.createElement("span");
+    s.textContent = `${label} · ${hint}`;
+    card.appendChild(b);
+    card.appendChild(s);
+    box.appendChild(card);
+  });
 }
 
 async function control(path, body) {
@@ -151,7 +187,7 @@ async function control(path, body) {
       method: "POST",
       body: body ? JSON.stringify(body) : undefined,
     });
-    updateControls(data.pipeline?.status || "running", data.pipeline?.stats?.e2e_ms?.p50, data.pipeline?.stats?.segments_translated || 0);
+    updateControls(data.pipeline?.status || "running", data.pipeline?.stats?.e2e_ms?.p50, T.studentCount);
     if (path === "start" && data.warnings?.length) data.warnings.forEach(toast);
     if (path === "start" && data.pipeline?.status !== "running") toast("পাইপলাইন শুরু হয়নি");
     return data;
@@ -180,14 +216,22 @@ $("stopBtn").onclick = async () => { await control("stop"); await loadMaterials(
 async function loadSegments() {
   const data = await api(`/api/teacher/session/${T.sessionId}/segments?after_seq=-1`);
   (data.segments || []).forEach((s) => T.segments.set(s.id, s));
+  T.translatedCount = [...T.segments.values()].filter((s) => s.bn).length;
   renderTranscript();
+  renderLiveMetrics(T.pipelineStatus, T.latencyMs, T.studentCount);
 }
 
 function mergeSegment(seg) {
   const prev = T.segments.get(seg.id) || {};
-  const changed = prev.bn !== seg.bn || prev.en !== seg.en;
-  T.segments.set(seg.id, { ...prev, ...seg });
+  const changed = (seg.bn && prev.bn !== seg.bn) || (seg.en && prev.en !== seg.en);
+  const incoming = { ...prev, ...seg };
+  if (!seg.bn && prev.bn) incoming.bn = prev.bn;
+  if (!seg.translated_text && prev.translated_text) incoming.translated_text = prev.translated_text;
+  T.segments.set(seg.id, incoming);
+  if (seg.e2e_ms) T.latencyMs = Number(seg.e2e_ms);
+  T.translatedCount = [...T.segments.values()].filter((s) => s.bn).length;
   renderTranscript(seg.id, changed);
+  renderLiveMetrics(T.pipelineStatus, T.latencyMs, T.studentCount);
 }
 
 function renderTranscript(highlightId, flash) {
@@ -662,7 +706,13 @@ async function loadAnswers() {
     }
     const table = document.createElement("table");
     const thead = document.createElement("thead");
-    thead.innerHTML = "<tr><th>শিক্ষার্থী</th><th>প্রশ্ন</th><th>উত্তর</th><th>ফল</th><th></th></tr>";
+    const headRow = document.createElement("tr");
+    ["শিক্ষার্থী", "প্রশ্ন", "উত্তর", "ফল", ""].forEach((label) => {
+      const th = document.createElement("th");
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
     table.appendChild(thead);
     const tb = document.createElement("tbody");
     data.answers.forEach((a) => {
@@ -737,6 +787,188 @@ $("deleteBtn").onclick = async () => {
   } catch (e) { toast(e.message); }
 };
 
+/* ------------------------------ exam mode ----------------------------- */
+function showExamError(message) {
+  $("examError").textContent = message || "";
+}
+
+async function uploadExamPaper() {
+  const file = $("examPaperFile").files[0];
+  if (!file) {
+    showExamError("প্রথমে একটি পরীক্ষার পত্র নির্বাচন করুন।");
+    return;
+  }
+  $("examPaperUploadBtn").disabled = true;
+  showExamError("");
+  try {
+    const res = await fetch(
+      `/api/teacher/session/${T.sessionId}/exam/paper?filename=${encodeURIComponent(file.name)}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+          "X-Teacher-Token": T.token,
+        },
+        body: file,
+      }
+    );
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).detail || detail; } catch (_) {}
+      throw new Error(detail);
+    }
+    const data = await res.json();
+    T.examPaper = data.paper;
+    $("examPaperStatus").textContent = `${data.paper.original_filename} · ${data.pages} পৃষ্ঠা`;
+    $("examCreateBtn").disabled = false;
+  } catch (err) {
+    showExamError(err.message);
+  } finally {
+    $("examPaperUploadBtn").disabled = false;
+  }
+}
+
+async function createExam() {
+  if (!T.examPaper) {
+    showExamError("প্রথমে পরীক্ষার পত্র আপলোড করুন।");
+    return;
+  }
+  const title = $("examTitle").value.trim();
+  const duration = Number($("examDuration").value);
+  if (!title || !Number.isInteger(duration) || duration < 1 || duration > 480) {
+    showExamError("শিরোনাম এবং ১–৪৮০ মিনিটের সময় দিন।");
+    return;
+  }
+  $("examCreateBtn").disabled = true;
+  showExamError("");
+  try {
+    await api(`/api/teacher/session/${T.sessionId}/exam`, {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        duration_min: duration,
+        paper_id: T.examPaper.paper_id,
+      }),
+    });
+    toast("পরীক্ষা তৈরি হয়েছে");
+    await loadExams();
+  } catch (err) {
+    showExamError(err.message);
+  } finally {
+    $("examCreateBtn").disabled = false;
+  }
+}
+
+async function loadExams() {
+  try {
+    const data = await api(`/api/teacher/session/${T.sessionId}/exam`);
+    T.exams = data.exams || [];
+    renderExams();
+  } catch (err) {
+    showExamError(err.message);
+  }
+}
+
+async function loadExamPaper() {
+  try {
+    const material = await api(`/api/teacher/session/${T.sessionId}/exam/paper`);
+    const paper = material?.content || material?.paper || material;
+    if (!paper?.paper_id) return;
+    T.examPaper = paper;
+    $("examPaperStatus").textContent = `${paper.original_filename || "পরীক্ষার পত্র"} · ${(paper.pages || []).length} পৃষ্ঠা`;
+    $("examCreateBtn").disabled = false;
+  } catch (_) {
+    T.examPaper = null;
+  }
+}
+
+function renderExams() {
+  const box = $("examList");
+  box.replaceChildren();
+  if (!T.exams.length) {
+    box.textContent = "এখনো কোনো পরীক্ষা তৈরি হয়নি।";
+    return;
+  }
+  T.exams.forEach((exam) => {
+    const row = document.createElement("div");
+    row.className = "seg";
+    const title = document.createElement("div");
+    title.textContent = `${exam.title} · ${exam.duration_min} মিনিট`;
+    const meta = document.createElement("div");
+    meta.className = "muted";
+    meta.textContent = `আইডি: ${exam.id} · অবস্থা: ${exam.status}`;
+    const tools = document.createElement("div");
+    tools.className = "tools";
+    if (exam.status === "lobby") {
+      const start = document.createElement("button");
+      start.className = "primary small";
+      start.textContent = "শুরু করুন";
+      start.onclick = () => updateExam(exam.id, "start");
+      tools.appendChild(start);
+    }
+    if (exam.status === "running") {
+      const end = document.createElement("button");
+      end.className = "danger small";
+      end.textContent = "শেষ করুন";
+      end.onclick = () => updateExam(exam.id, "end");
+      tools.appendChild(end);
+    }
+    const answers = document.createElement("button");
+    answers.className = "ghost small";
+    answers.textContent = "জমা উত্তর দেখুন";
+    answers.onclick = () => showExamAnswers(exam.id);
+    tools.appendChild(answers);
+    row.appendChild(title);
+    row.appendChild(meta);
+    row.appendChild(tools);
+    box.appendChild(row);
+  });
+}
+
+async function updateExam(examId, action) {
+  showExamError("");
+  try {
+    await api(`/api/teacher/session/${T.sessionId}/exam/${encodeURIComponent(examId)}/${action}`, {
+      method: "POST",
+    });
+    toast(action === "start" ? "পরীক্ষা শুরু হয়েছে" : "পরীক্ষা শেষ হয়েছে");
+    await loadExams();
+  } catch (err) {
+    showExamError(err.message);
+  }
+}
+
+async function showExamAnswers(examId) {
+  showExamError("");
+  try {
+    const data = await api(`/api/teacher/session/${T.sessionId}/exam/${encodeURIComponent(examId)}/answers`);
+    const box = $("examList");
+    const result = document.createElement("div");
+    result.className = "seg";
+    const heading = document.createElement("div");
+    heading.textContent = `পরীক্ষা ${examId}-এর জমা উত্তর`;
+    result.appendChild(heading);
+    if (!(data.answers || []).length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "এখনো কোনো উত্তর জমা পড়েনি।";
+      result.appendChild(empty);
+    } else {
+      data.answers.forEach((answer) => {
+        const p = document.createElement("p");
+        p.textContent = `${answer.student_name} · ${answer.question_id}: ${answer.answer}`;
+        result.appendChild(p);
+      });
+    }
+    box.prepend(result);
+  } catch (err) {
+    showExamError(err.message);
+  }
+}
+
+$("examPaperUploadBtn").onclick = uploadExamPaper;
+$("examCreateBtn").onclick = createExam;
+
 /* ------------------------------ websocket ----------------------------- */
 function connectWs() {
   if (!T.token || !T.sessionId) return;
@@ -746,7 +978,11 @@ function connectWs() {
     `${proto}://${location.host}/ws/teacher?session_id=${encodeURIComponent(T.sessionId)}&token=${encodeURIComponent(T.token)}`
   );
   T.ws = ws;
-  ws.onopen = () => { T.retry = 0; setConn("live", "লাইভ"); };
+  ws.onopen = () => {
+    T.retry = 0;
+    setConn("live", "লাইভ");
+    loadSegments().catch((err) => toast(err.message));
+  };
   ws.onmessage = (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (_) { return; }
@@ -758,7 +994,7 @@ function connectWs() {
     }
     if (msg.type === "transcript.final") {
       $("partialCard").style.display = "none";
-      mergeSegment({ ...msg.segment, bn: "" });
+      mergeSegment(msg.segment || {});
       return;
     }
     if (msg.type === "segment") { mergeSegment(msg.segment); return; }
@@ -769,6 +1005,15 @@ function connectWs() {
     }
     if (msg.type === "materials.updated") { loadMaterials(); return; }
     if (msg.type === "answer.submitted") { loadAnswers(); return; }
+    if (msg.type === "exam.answer.submitted") { loadExams(); return; }
+    if (msg.type === "exam.started" || msg.type === "exam.ended" || msg.type === "exam.locked") {
+      loadExams();
+      return;
+    }
+    if (msg.type === "exam.violation" || msg.type === "exam.host_internet_detected") {
+      showExamError(msg.type === "exam.violation" ? "পরীক্ষার নিয়ম লঙ্ঘন শনাক্ত হয়েছে।" : "ডিভাইসে ইন্টারনেট সংযোগ শনাক্ত হয়েছে।");
+      return;
+    }
     if (msg.type === "classroom") { updateControls(msg.status); }
     if (msg.type === "pipeline.status") { updateControls(msg.status, msg.latency_ms, msg.student_count); }
   };
