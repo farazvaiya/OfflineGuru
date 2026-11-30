@@ -11,6 +11,7 @@ exactly what the live pipeline consumes.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import wave
@@ -60,6 +61,40 @@ SENTENCES = [
 ]
 
 
+def _resample_without_ffmpeg(raw_path: Path, final_path: Path) -> None:
+    """Resample the 22.05 kHz mono WAV to 16 kHz using numpy only.
+
+    ffmpeg is optional: some classroom laptops do not ship it, and this script
+    must keep working fully offline with the Python dependencies we already
+    declare.
+    """
+    import numpy as np
+
+    with wave.open(str(raw_path), "rb") as wf:
+        channels = wf.getnchannels()
+        width = wf.getsampwidth()
+        rate = wf.getframerate()
+        frames = wf.readframes(wf.getnframes())
+
+    if width != 2:
+        raise SystemExit(f"unsupported sample width: {width}")
+
+    data = np.frombuffer(frames, dtype=np.int16)
+    if channels > 1:
+        data = data.reshape(-1, channels).mean(axis=1).astype(np.int16)
+    if rate != 16000:
+        target_n = max(1, round(len(data) * 16000 / rate))
+        old_x = np.arange(len(data), dtype=np.float64)
+        new_x = np.linspace(0, len(data) - 1, target_n, dtype=np.float64)
+        data = np.interp(new_x, old_x, data).astype(np.int16)
+
+    with wave.open(str(final_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(data.tobytes())
+
+
 def main() -> int:
     from piper import PiperVoice
     from piper.config import SynthesisConfig
@@ -90,10 +125,14 @@ def main() -> int:
         wf.setframerate(22050)
         wf.writeframes(bytes(pcm))
 
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-i", str(raw_path), "-ar", "16000", "-ac", "1", str(final_path)],
-        check=True,
-    )
+    if shutil.which("ffmpeg"):
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", str(raw_path), "-ar", "16000", "-ac", "1", str(final_path)],
+            check=True,
+        )
+    else:
+        print("ffmpeg not found; resampling with numpy", flush=True)
+        _resample_without_ffmpeg(raw_path, final_path)
     raw_path.unlink(missing_ok=True)
     (out_dir / "lecture.txt").write_text("\n".join(SENTENCES) + "\n", encoding="utf-8")
     with wave.open(str(final_path)) as wf:
