@@ -13,6 +13,7 @@ const state = {
   summary: null,
   // Autoplay permission must be granted in each document via a browser gesture.
   audioEnabled: false,
+  audioMuted: false,
   audioContext: null,
   activeSource: null,
   audioStatus: "disabled",
@@ -27,6 +28,11 @@ const state = {
   maxObservedSeq: 0,
   pendingAudio: new Map(),
   audioWaitTimer: null,
+  exam: null,
+  examPaper: null,
+  examQuestions: [],
+  examTimer: null,
+  examWs: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -125,7 +131,6 @@ async function fetchState() {
     renderQuiz();
     renderSummary();
     renderProgress();
-    if (data.live) setConnection("live", "লাইভ");
   } catch (_) {}
 }
 
@@ -162,7 +167,7 @@ function connectWs() {
     const delay = Math.min(15000, 800 * Math.pow(1.6, state.retry++));
     setTimeout(async () => {
       if (await resume()) {
-        setConnection("live", "লাইভ");
+        setConnection("warn", "পুনঃসংযোগ…");
       } else {
         connectWs();
       }
@@ -177,7 +182,6 @@ function handleEvent(msg) {
     return;
   }
   if (msg.type === "hello") {
-    if (msg.live) setConnection("live", "লাইভ");
     return;
   }
   if (msg.type === "transcript.partial") {
@@ -236,6 +240,24 @@ function handleEvent(msg) {
   }
   if (msg.type === "materials.updated") {
     fetchState();
+    return;
+  }
+  if (msg.type === "exam.started") {
+    $("examIdInput").value = msg.exam_id || $("examIdInput").value;
+    if (msg.exam_id) {
+      loadExam(msg.exam_id).catch((err) => showExamError(err.message));
+    }
+    return;
+  }
+  if (msg.type === "exam.violation" || msg.type === "exam.host_internet_detected") {
+    showExamError(msg.type === "exam.violation" ? "পরীক্ষার নিয়ম লঙ্ঘন শনাক্ত হয়েছে।" : "শিক্ষকের ডিভাইসে ইন্টারনেট সংযোগ শনাক্ত হয়েছে।");
+    return;
+  }
+  if (msg.type === "exam.ended" || msg.type === "exam.locked") {
+    if (state.exam?.id === msg.exam_id) {
+      state.exam.status = msg.type === "exam.locked" ? "locked" : "ended";
+      renderExam();
+    }
     return;
   }
   if (msg.type === "classroom") {
@@ -331,16 +353,18 @@ window.addEventListener("scroll", () => {
 /* ------------------------------- audio -------------------------------- */
 function updateAudioBtn() {
   const btn = $("audioBtn");
-  btn.textContent = state.audioEnabled ? "🔊 অডিও চালু" : "🔊 শুনতে শুরু করুন";
+  btn.textContent = state.audioEnabled
+    ? "🔊 অডিও চালু (মিউট করুন)"
+    : (state.audioMuted ? "🔇 অডিও মিউট" : "🔊 শুনতে শুরু করুন");
   btn.setAttribute("aria-pressed", String(state.audioEnabled));
-  btn.disabled = state.audioEnabled;
-  updateAudioStatus(state.audioEnabled ? "enabled" : state.audioStatus);
+  btn.disabled = false;
+  updateAudioStatus(state.audioEnabled ? "enabled" : (state.audioMuted ? "muted" : state.audioStatus));
 }
 function updateAudioStatus(kind, seq = null) {
   state.audioStatus = kind;
   const el = $("audioStatus"); if (!el) return;
   const queueCount = state.audioQueue.length;
-  const baseLabels = { disabled:"অডিও চালু করতে একবার “শুনতে শুরু করুন” চাপুন", enabled:"অডিও চালু", waiting:"অডিওর অপেক্ষায়…", blocked:"অডিও প্লেব্যাক ব্লক হয়েছে — আবার শুনতে শুরু করুন চাপুন", error:"অডিও ত্রুটি — পরের অংশ চালানোর চেষ্টা হবে", playing:seq == null ? "অডিও চলছে" : "অডিও চলছে · অংশ " + seq };
+  const baseLabels = { disabled:"অডিও চালু করতে একবার “অডিও চালু করুন” চাপুন", enabled:"অডিও চালু", muted:"অডিও মিউট", waiting:"অডিওর অপেক্ষায়…", blocked:"অডিও প্লেব্যাক ব্লক হয়েছে — আবার অডিও চালু করুন চাপুন", error:"অডিও ত্রুটি — পরের অংশ চালানোর চেষ্টা হবে", playing:seq == null ? "অডিও চলছে" : "অডিও চলছে · অংশ " + seq };
   let text = baseLabels[kind] || baseLabels.error;
   if (queueCount > 0 && kind !== "playing") {
     text += ` (${queueCount} কতারে)`;
@@ -379,8 +403,36 @@ async function drainAudio(){
  state.audioBusy=true;try{await playAudio(item);if(state.audioEnabled)updateAudioStatus("enabled");}catch(err){const blocked=err&&err.name==="NotAllowedError";updateAudioStatus(blocked?"blocked":"error");if(blocked){state.audioEnabled=false;state.audioQueue=[];state.queued.clear();updateAudioBtn();}console.warn("student audio playback failed",err);}finally{state.audioBusy=false;if(state.audioEnabled)drainAudio();}
 }
 async function unlockAudio(){const Ctx=window.AudioContext||window.webkitAudioContext;if(!Ctx)throw Object.assign(new Error("Web Audio unavailable"),{name:"NotSupportedError"});if(!state.audioContext||state.audioContext.state==="closed")state.audioContext=new Ctx();await state.audioContext.resume();if(state.audioContext.state!=="running")throw Object.assign(new Error("Audio context suspended"),{name:"NotAllowedError"});}
-async function enableAutomaticAudio(){try{await unlockAudio();state.audioEnabled=true;startAtLiveEdge();updateAudioBtn();updateAudioStatus("enabled");drainAudio();}catch(err){updateAudioStatus(err&&err.name==="NotAllowedError"?"blocked":"error");updateAudioBtn();}}
-async function manualReplay(seg){try{if(!state.audioEnabled){await unlockAudio();state.audioEnabled=true;startAtLiveEdge();updateAudioBtn();}if(seg&&seg.audio_url){state.manualQueue.push(seg);drainAudio();}}catch(err){updateAudioStatus(err&&err.name==="NotAllowedError"?"blocked":"error");}}
+async function enableAutomaticAudio(){try{await unlockAudio();state.audioEnabled=true;state.audioMuted=false;startAtLiveEdge();updateAudioBtn();updateAudioStatus("enabled");drainAudio();}catch(err){updateAudioStatus(err&&err.name==="NotAllowedError"?"blocked":"error");updateAudioBtn();}}
+function muteAutomaticAudio(){
+  state.audioEnabled=false;
+  state.audioMuted=true;
+  state.audioQueue=[];
+  state.manualQueue=[];
+  state.queued.clear();
+  state.pendingAudio.clear();
+  if(state.audioWaitTimer){clearTimeout(state.audioWaitTimer);state.audioWaitTimer=null;}
+  const source=state.activeSource;
+  state.activeSource=null;
+  if(source){try{source.stop();}catch(_){}try{source.disconnect();}catch(_){}}
+  state.audioBusy=false;
+  updateAudioBtn();
+  updateAudioStatus("muted");
+}
+function toggleAutomaticAudio(){
+  if(state.audioEnabled){muteAutomaticAudio();return;}
+  if(state.audioMuted){
+    state.audioMuted=false;
+    state.audioEnabled=true;
+    startAtLiveEdge();
+    updateAudioBtn();
+    updateAudioStatus("enabled");
+    drainAudio();
+    return;
+  }
+  enableAutomaticAudio();
+}
+async function manualReplay(seg){try{if(!state.audioEnabled){await unlockAudio();state.audioEnabled=true;state.audioMuted=false;startAtLiveEdge();updateAudioBtn();}if(seg&&seg.audio_url){state.manualQueue.push(seg);drainAudio();}}catch(err){updateAudioStatus(err&&err.name==="NotAllowedError"?"blocked":"error");}}
 async function playAudio(seg){const ctx=state.audioContext;if(!seg||!seg.audio_url)return;if(!ctx||ctx.state!=="running")throw Object.assign(new Error("Audio context is not unlocked"),{name:"NotAllowedError"});updateAudioStatus("waiting");const url=seg.audio_url+(seg.audio_url.includes("?")?"&":"?")+"token="+encodeURIComponent(state.token);const response=await fetch(url);if(!response.ok)throw new Error("Audio HTTP "+response.status);const buffer=await ctx.decodeAudioData((await response.arrayBuffer()).slice(0));if(!buffer||!(buffer.duration>0))throw new Error("Audio segment decoded to an empty buffer");const source=ctx.createBufferSource();source.buffer=buffer;source.connect(ctx.destination);state.activeSource=source;await new Promise((resolve,reject)=>{let settled=false,watchdog=null;const done=()=>{if(settled)return;settled=true;if(watchdog)clearTimeout(watchdog);state.activeSource=null;resolve();};const fail=(err)=>{if(settled)return;settled=true;if(watchdog)clearTimeout(watchdog);reject(err);};source.onended=done;/* A backgrounded tab can swallow `ended`; never leave the queue stuck. */watchdog=setTimeout(()=>{try{source.stop();}catch(_){}done();},Math.max(5000,buffer.duration*1000+2500));try{source.start(0);const el=$("audioStatus");el.dataset.playCount=String(Number(el.dataset.playCount||0)+1);updateAudioStatus("playing",Number(seg.seq||seg.sequence_number||0));window.dispatchEvent(new CustomEvent("guru:audio-start",{detail:{segmentId:seg.id,seq:Number(seg.seq||0)}}));}catch(err){fail(err);}});}
 
 /* ------------------------------ summary ------------------------------- */
@@ -678,6 +730,190 @@ function renderProgress() {
   root.appendChild(note);
 }
 
+/* ------------------------------ exam mode ----------------------------- */
+function showExamError(message) {
+  $("examError").textContent = message || "";
+}
+
+function extractExamQuestions(paper) {
+  const pages = Array.isArray(paper?.pages) ? paper.pages : [];
+  const questions = [];
+  pages.forEach((page, pageIndex) => {
+    String(page || "").split(/\r?\n/).forEach((line) => {
+      const match = line.trim().match(/^(?:q(?:uestion)?\s*)?(\d{1,2})\s*[.)]\s*(.+)$/i);
+      if (!match) return;
+      questions.push({
+        id: `q${match[1]}`,
+        number: Number(match[1]),
+        text: match[2].trim(),
+        page: pageIndex + 1,
+      });
+    });
+  });
+  questions.sort((a, b) => a.number - b.number);
+  const seen = new Set();
+  return questions.filter((q) => {
+    if (seen.has(q.id)) return false;
+    seen.add(q.id);
+    return true;
+  });
+}
+
+async function loadExam(examId) {
+  examId = String(examId || "").trim();
+  if (!examId) throw new Error("পরীক্ষার আইডি দিন।");
+  showExamError("");
+  const online = navigator.onLine ? "true" : "false";
+  const data = await api(
+    `/api/student/exam/${encodeURIComponent(examId)}/paper?token=${encodeURIComponent(state.token)}&student_online=${online}`
+  );
+  state.exam = data.exam;
+  state.examPaper = data.paper;
+  state.examQuestions = extractExamQuestions(data.paper);
+  $("examIdInput").value = examId;
+  renderExam();
+  await loadExamAnswers(examId);
+}
+
+async function loadExamAnswers(examId) {
+  try {
+    const data = await api(`/api/student/exam/${encodeURIComponent(examId)}/answers?token=${encodeURIComponent(state.token)}`);
+    (data.answers || []).forEach((answer) => {
+      const input = document.getElementById(`exam-answer-${answer.question_id}`);
+      if (input) input.value = answer.answer || "";
+    });
+  } catch (_) {}
+}
+
+function renderExam() {
+  const exam = state.exam;
+  const paperBox = $("examPaperBox");
+  const questionsBox = $("examQuestions");
+  paperBox.replaceChildren();
+  questionsBox.replaceChildren();
+  if (!exam) {
+    $("examStatus").textContent = "পরীক্ষায় যোগ দিন";
+    $("examTimerBox").hidden = true;
+    $("examSubmitBtn").disabled = true;
+    return;
+  }
+
+  $("examStatus").textContent = `${exam.title || "পরীক্ষা"} · ${exam.status || "lobby"}`;
+  const timerBox = $("examTimerBox");
+  timerBox.replaceChildren();
+  timerBox.hidden = false;
+  const timerMetric = document.createElement("div");
+  timerMetric.className = "metric";
+  const timerValue = document.createElement("b");
+  timerValue.id = "examCountdown";
+  const timerLabel = document.createElement("span");
+  timerLabel.textContent = "বাকি সময়";
+  timerMetric.appendChild(timerValue);
+  timerMetric.appendChild(timerLabel);
+  timerBox.appendChild(timerMetric);
+  updateExamCountdown();
+
+  const pages = Array.isArray(state.examPaper?.pages) ? state.examPaper.pages : [];
+  pages.forEach((page, index) => {
+    const section = document.createElement("section");
+    section.className = "seg";
+    const heading = document.createElement("strong");
+    heading.textContent = `পৃষ্ঠা ${index + 1}`;
+    const body = document.createElement("div");
+    body.style.whiteSpace = "pre-wrap";
+    body.style.marginTop = ".4rem";
+    body.textContent = String(page || "");
+    section.appendChild(heading);
+    section.appendChild(body);
+    paperBox.appendChild(section);
+  });
+
+  if (!state.examQuestions.length) {
+    const note = document.createElement("p");
+    note.className = "muted";
+    note.textContent = "পত্রে সংখ্যাযুক্ত কোনো প্রশ্ন পাওয়া যায়নি। সাধারণ উত্তর ঘরে আপনার উত্তর লিখুন।";
+    questionsBox.appendChild(note);
+    state.examQuestions = [{ id: "q1", number: 1, text: "সাধারণ উত্তর", page: 1 }];
+  }
+  state.examQuestions.forEach((question) => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "seg";
+    const label = document.createElement("label");
+    label.setAttribute("for", `exam-answer-${question.id}`);
+    label.textContent = `${question.number}. ${question.text}`;
+    const input = document.createElement("textarea");
+    input.id = `exam-answer-${question.id}`;
+    input.maxLength = 2000;
+    input.rows = 4;
+    input.setAttribute("aria-label", `প্রশ্ন ${question.number}-এর উত্তর`);
+    wrapper.appendChild(label);
+    wrapper.appendChild(input);
+    questionsBox.appendChild(wrapper);
+  });
+  $("examSubmitBtn").disabled = exam.status !== "running";
+}
+
+function updateExamCountdown() {
+  const target = $("examCountdown");
+  if (!target || !state.exam) return null;
+  const start = Number(state.exam.started_at || 0);
+  const duration = Number(state.exam.duration_min || 0) * 60;
+  if (!start || !duration) {
+    target.textContent = "অপেক্ষমাণ";
+    return null;
+  }
+  const remaining = Math.max(0, Math.ceil(start + duration - Date.now() / 1000));
+  target.textContent = fmtTime(remaining);
+  if (remaining === 0) {
+    $("examSubmitBtn").disabled = true;
+    $("examStatus").textContent = `${state.exam.title || "পরীক্ষা"} · সময় শেষ`;
+  }
+  return remaining;
+}
+
+async function submitExamAnswers() {
+  if (!state.exam?.id) return;
+  const button = $("examSubmitBtn");
+  button.disabled = true;
+  showExamError("");
+  try {
+    for (const question of state.examQuestions) {
+      const input = document.getElementById(`exam-answer-${question.id}`);
+      const answer = input?.value.trim() || "";
+      if (!answer) continue;
+      await api(`/api/student/exam/answer?token=${encodeURIComponent(state.token)}`, {
+        method: "POST",
+        body: JSON.stringify({
+          exam_id: state.exam.id,
+          question_id: question.id,
+          answer,
+          student_online: navigator.onLine,
+        }),
+      });
+    }
+    toast("উত্তর জমা হয়েছে");
+    await loadExamAnswers(state.exam.id);
+  } catch (err) {
+    showExamError(err.message);
+  } finally {
+    const remaining = updateExamCountdown();
+    button.disabled = state.exam?.status !== "running" || remaining === 0;
+  }
+}
+
+$("examJoinBtn").onclick = async () => {
+  $("examJoinBtn").disabled = true;
+  try {
+    await loadExam($("examIdInput").value);
+  } catch (err) {
+    showExamError(err.message);
+  } finally {
+    $("examJoinBtn").disabled = false;
+  }
+};
+$("examSubmitBtn").onclick = submitExamAnswers;
+state.examTimer = setInterval(updateExamCountdown, 1000);
+
 /* ------------------------------- events ------------------------------- */
 document.querySelectorAll(".tabs button").forEach((btn) => {
   btn.onclick = () => {
@@ -707,7 +943,7 @@ $("joinBtn").onclick = async () => {
   }
 };
 
-$("audioBtn").onclick = () => enableAutomaticAudio();
+$("audioBtn").onclick = toggleAutomaticAudio;
 
 $("leaveBtn").onclick = () => {
   localStorage.removeItem("guru.student.token");
