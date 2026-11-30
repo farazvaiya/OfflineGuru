@@ -56,6 +56,23 @@ function setConnection(kind, text) {
   $("connText").textContent = text;
 }
 
+function errorDetail(detail, fallback) {
+  // FastAPI validation errors arrive as a list of objects: render them as
+  // readable text instead of "[object Object]".
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => (item && item.msg ? `${(item.loc || []).join(".")}: ${item.msg}` : JSON.stringify(item)))
+      .filter(Boolean);
+    if (parts.length) return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.msg === "string") return detail.msg;
+    return JSON.stringify(detail);
+  }
+  return fallback;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     ...opts,
@@ -63,7 +80,7 @@ async function api(path, opts = {}) {
   });
   if (!res.ok) {
     let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch (_) {}
+    try { detail = errorDetail((await res.json()).detail, res.statusText); } catch (_) {}
     throw new Error(detail);
   }
   return res.json();

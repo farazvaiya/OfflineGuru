@@ -732,7 +732,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, "kind must be summary or quiz")
         material = storage.get_material(session_id, kind)
         if not material:
-            raise HTTPException(404, "Material not generated yet")
+            # "Not generated yet" is a normal state, not an error: the teacher
+            # console polls this endpoint, and a 404 would show up as a console
+            # error on every poll.
+            return {"id": None, "kind": kind, "status": "none", "content": {}}
         return material
 
     @app.patch("/api/teacher/session/{session_id}/materials/{kind}")

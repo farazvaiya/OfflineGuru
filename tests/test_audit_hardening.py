@@ -279,6 +279,123 @@ def test_disabled_tts_uses_null_bidirectional_tts(audit_app: Any) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Exam API bodies must be parsed from the JSON body, not from query params
+# ---------------------------------------------------------------------------
+def test_create_exam_accepts_a_json_body(audit_app: Any, audit_session: dict[str, str]) -> None:
+    paper = b"1. What is photosynthesis?\n2. Where is chlorophyll?\n"
+    status, payload = _request(
+        audit_app,
+        "POST",
+        f"/api/teacher/session/{audit_session['session_id']}/exam/paper",
+        query_string="filename=paper.txt",
+        headers=[
+            (b"content-type", b"text/plain"),
+            (b"x-teacher-token", audit_session["token"].encode()),
+        ],
+        body_chunks=[paper],
+    )
+    assert status == 200, payload
+    paper_id = payload["paper"]["paper_id"]
+
+    status, payload = _request(
+        audit_app,
+        "POST",
+        f"/api/teacher/session/{audit_session['session_id']}/exam",
+        headers=[
+            (b"content-type", b"application/json"),
+            (b"x-teacher-token", audit_session["token"].encode()),
+        ],
+        body_chunks=[
+            json.dumps(
+                {"title": "Audit exam", "duration_min": 5, "paper_id": paper_id}
+            ).encode()
+        ],
+    )
+    assert status == 200, payload
+    assert payload["exam"]["title"] == "Audit exam"
+    assert payload["exam"]["duration_min"] == 5
+
+
+def test_create_exam_rejects_invalid_body(audit_app: Any, audit_session: dict[str, str]) -> None:
+    status, _payload = _request(
+        audit_app,
+        "POST",
+        f"/api/teacher/session/{audit_session['session_id']}/exam",
+        headers=[
+            (b"content-type", b"application/json"),
+            (b"x-teacher-token", audit_session["token"].encode()),
+        ],
+        body_chunks=[json.dumps({"title": "", "duration_min": 0}).encode()],
+    )
+    assert status == 422
+
+
+def test_listing_exams_survives_stored_answers(audit_app: Any, audit_session: dict[str, str]) -> None:
+    """Answer rows share the "exam_" material prefix and must not be parsed
+    as exam sessions (that used to crash the endpoint with a 500)."""
+    ctx = audit_app.state.ctx
+    session_id = audit_session["session_id"]
+    exam_id = "exam123"
+    ctx.storage.upsert_material(
+        session_id,
+        f"exam_{exam_id}",
+        {
+            "id": exam_id,
+            "session_id": session_id,
+            "title": "Audit exam",
+            "paper_id": "paper-1",
+            "duration_min": 5,
+            "status": "lobby",
+            "created_at": 1.0,
+            "started_at": None,
+            "ended_at": None,
+            "host_internet_detected": False,
+        },
+        status="lobby",
+    )
+    # A stored answer row: same prefix, different shape.
+    ctx.storage.upsert_material(
+        session_id,
+        f"exam_answer_{exam_id}_student1_q1",
+        {"exam_id": exam_id, "question_id": "q1", "answer": "Sunlight"},
+        status="submitted",
+    )
+
+    status, payload = _request(
+        audit_app,
+        "GET",
+        f"/api/teacher/session/{session_id}/exam",
+        headers=[(b"x-teacher-token", audit_session["token"].encode())],
+    )
+    assert status == 200, payload
+    assert [exam["id"] for exam in payload["exams"]] == [exam_id]
+
+
+def test_missing_materials_answer_without_404(audit_app: Any, audit_session: dict[str, str]) -> None:
+    """The teacher console polls these endpoints; a 404 would show up as a
+    browser console error on every poll."""
+    session_id = audit_session["session_id"]
+    for kind in ("summary", "quiz"):
+        status, payload = _request(
+            audit_app,
+            "GET",
+            f"/api/teacher/session/{session_id}/materials/{kind}",
+            headers=[(b"x-teacher-token", audit_session["token"].encode())],
+        )
+        assert status == 200, payload
+        assert payload["status"] == "none"
+
+    status, payload = _request(
+        audit_app,
+        "GET",
+        f"/api/teacher/session/{session_id}/exam/paper",
+        headers=[(b"x-teacher-token", audit_session["token"].encode())],
+    )
+    assert status == 200, payload
+    assert payload["status"] == "none"
+
+
+# ---------------------------------------------------------------------------
 # Phase B frontend: teacher console
 # ---------------------------------------------------------------------------
 def test_teacher_does_not_overwrite_translation_with_empty_string() -> None:

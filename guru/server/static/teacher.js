@@ -65,6 +65,23 @@ function updateStatusBadge(status, latencyMs, studentCount) {
   }
 }
 
+function errorDetail(detail, fallback) {
+  // FastAPI validation errors arrive as a list of objects: render them as
+  // readable text instead of "[object Object]".
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => (item && item.msg ? `${(item.loc || []).join(".")}: ${item.msg}` : JSON.stringify(item)))
+      .filter(Boolean);
+    if (parts.length) return parts.join("; ");
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.msg === "string") return detail.msg;
+    return JSON.stringify(detail);
+  }
+  return fallback;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     ...opts,
@@ -76,7 +93,7 @@ async function api(path, opts = {}) {
   });
   if (!res.ok) {
     let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch (_) {}
+    try { detail = errorDetail((await res.json()).detail, res.statusText); } catch (_) {}
     if (res.status === 401 || res.status === 403) localStorage.removeItem("guru.teacher.token");
     throw new Error(detail);
   }
@@ -316,8 +333,10 @@ async function loadMaterials() {
   for (const kind of ["summary", "quiz"]) {
     try {
       const m = await api(`/api/teacher/session/${T.sessionId}/materials/${kind}`);
-      if (kind === "summary") { T.summary = m; renderSummary(); }
-      else { T.quiz = m; renderQuiz(); }
+      // The API answers 200 with status "none" when nothing was generated yet.
+      const value = m && m.status !== "none" ? m : null;
+      if (kind === "summary") { T.summary = value; renderSummary(); }
+      else { T.quiz = value; renderQuiz(); }
     } catch (_) {
       if (kind === "summary") { T.summary = null; renderSummary(); }
       else { T.quiz = null; renderQuiz(); }
@@ -814,7 +833,7 @@ async function uploadExamPaper() {
     );
     if (!res.ok) {
       let detail = res.statusText;
-      try { detail = (await res.json()).detail || detail; } catch (_) {}
+      try { detail = errorDetail((await res.json()).detail, res.statusText); } catch (_) {}
       throw new Error(detail);
     }
     const data = await res.json();
@@ -872,7 +891,7 @@ async function loadExams() {
 async function loadExamPaper() {
   try {
     const material = await api(`/api/teacher/session/${T.sessionId}/exam/paper`);
-    const paper = material?.content || material?.paper || material;
+    const paper = material?.content?.paper_id ? material.content : material?.paper || material;
     if (!paper?.paper_id) return;
     T.examPaper = paper;
     $("examPaperStatus").textContent = `${paper.original_filename || "পরীক্ষার পত্র"} · ${(paper.pages || []).length} পৃষ্ঠা`;

@@ -272,6 +272,38 @@ class ExamSession:
     host_internet_detected: bool = False
 
 
+_EXAM_SESSION_FIELDS = frozenset(
+    {
+        "id",
+        "session_id",
+        "title",
+        "paper_id",
+        "duration_min",
+        "status",
+        "created_at",
+        "started_at",
+        "ended_at",
+        "host_internet_detected",
+    }
+)
+
+
+def _exam_session_from_content(content: Any) -> ExamSession:
+    """Build an ExamSession from stored material content.
+
+    Unknown keys are ignored so a richer material (for example a stored
+    answer row) can never crash the exam endpoints.
+    """
+    data = {key: value for key, value in dict(content or {}).items() if key in _EXAM_SESSION_FIELDS}
+    data.setdefault("id", "")
+    data.setdefault("session_id", "")
+    data.setdefault("title", "")
+    data.setdefault("duration_min", 0)
+    data.setdefault("status", "lobby")
+    data.setdefault("created_at", 0.0)
+    return ExamSession(**data)
+
+
 class ExamService:
     """Manages exam sessions and enforcement."""
 
@@ -345,20 +377,23 @@ class ExamService:
         if not material:
             return None
         content = material.get("content", {})
-        return ExamSession(**content)
+        return _exam_session_from_content(content)
 
     def list_exam_sessions(self, session_id: str) -> list[ExamSession]:
         """List all exam sessions for a class session."""
         exams = []
-        # We need to query materials with kind like "exam_%" but exclude "exam_paper"
+        # Exam sessions live in materials named "exam_<id>". Other exam-related
+        # materials (the paper, the per-answer records) share the prefix and
+        # must not be parsed as exam sessions.
         with self.storage._lock:
             rows = self.storage._conn.execute(
-                "SELECT content_json FROM materials WHERE session_id=? AND kind LIKE 'exam_%' AND kind != 'exam_paper' ORDER BY created_at",
+                "SELECT content_json FROM materials WHERE session_id=? AND kind LIKE 'exam_%' "
+                "AND kind != 'exam_paper' AND kind NOT LIKE 'exam_answer_%' ORDER BY created_at",
                 (session_id,),
             ).fetchall()
         for row in rows:
             content = json.loads(row["content_json"])
-            exams.append(ExamSession(**content))
+            exams.append(_exam_session_from_content(content))
         return exams
 
     def start_exam(self, session_id: str, exam_id: str, host_online: bool) -> ExamSession:

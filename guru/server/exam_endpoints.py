@@ -12,6 +12,7 @@ import time
 from typing import Any
 
 from fastapi import Header, HTTPException, Query, Request, WebSocket
+from pydantic import BaseModel, Field
 
 from ..config import Settings
 from ..education.exam import (
@@ -23,6 +24,26 @@ from ..education.exam import (
 from ..storage import Storage
 
 log = logging.getLogger(__name__)
+
+
+class SubmitExamAnswerBody(BaseModel):
+    """Body of ``POST /api/student/exam/answer``."""
+
+    exam_id: str = Field(min_length=1, max_length=40)
+    question_id: str = Field(min_length=1, max_length=80)
+    answer: str = Field(min_length=1, max_length=4000)
+
+
+class CreateExamBody(BaseModel):
+    """Body of ``POST /api/teacher/session/{session_id}/exam``.
+
+    Declared here (and not as ``Any``) so FastAPI parses the JSON body
+    instead of treating it as a query parameter.
+    """
+
+    title: str = Field(min_length=1, max_length=120)
+    duration_min: int = Field(ge=1, le=480)
+    paper_id: str = Field(min_length=1, max_length=40)
 
 
 def register_exam_endpoints(
@@ -103,13 +124,16 @@ def register_exam_endpoints(
         teacher_session(session_id, x_teacher_token)
         material = storage.get_material(session_id, "exam_paper")
         if not material:
-            raise HTTPException(404, "Exam paper not uploaded")
+            # No paper uploaded yet is a normal state (the teacher console
+            # polls this), so answer 200 instead of 404 to keep the browser
+            # console clean.
+            return {"id": None, "kind": "exam_paper", "status": "none", "content": {}}
         return material
 
     @app.post("/api/teacher/session/{session_id}/exam")
     async def create_exam(
         session_id: str,
-        body: Any,  # CreateExamBody - defined at module level in app.py
+        body: CreateExamBody,
         x_teacher_token: str | None = Header(default=None),
     ) -> dict[str, Any]:
         """Create an exam session (lobby state)."""
@@ -302,7 +326,7 @@ def register_exam_endpoints(
 
     @app.post("/api/student/exam/answer")
     async def submit_exam_answer(
-        body: Any,  # SubmitExamAnswerBody - defined at module level in app.py
+        body: SubmitExamAnswerBody,
         token: str = Query(...),
     ) -> dict[str, Any]:
         """Submit a free-text answer for an exam.
