@@ -28,10 +28,13 @@ with zero cloud calls."
 
 **0:30 — Show it's offline (30 s)**
 ```bash
-sudo nmcli networking off       # or show Wi-Fi client disabled, Ethernet unplugged
+# Disable uplink while keeping hotspot active (no sudo needed)
+nmcli connection down <uplink-connection-name>  # e.g., 'Wired connection 1'
+# Or if using Mode C hotspot: it has no uplink by design
 ```
 Show the phones are on the laptop's hotspot (no Internet). The teacher console
-still loads. `/api/health` shows the local IP and "Internet: none".
+still loads. `/api/health` shows the local IP and "Internet: none". The server
+never tried to reach the Internet — verified by `scripts/verify_offline.py`.
 
 **1:00 — Start the class (45 s)**
 Teacher console → title "Photosynthesis" → **ক্লাস তৈরি করুন**. Point at the class

@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Reproducible real-time benchmark for the streaming pipeline.
 
 Feeds a WAV file through the *real* models at real-time pace and records what a
@@ -24,19 +25,20 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Self
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from guru.asr import WhisperAsr  # noqa: E402
-from guru.bus import EventBus  # noqa: E402
-from guru.config import load_settings  # noqa: E402
-from guru.pipeline import ClassroomPipeline  # noqa: E402
-from guru.storage import Storage  # noqa: E402
-from guru.translate import build_translator  # noqa: E402
-from guru.tts import NullTts, PiperTts  # noqa: E402
+from guru.asr import WhisperAsr
+from guru.bus import EventBus
+from guru.config import load_settings
+from guru.pipeline import ClassroomPipeline
+from guru.storage import Storage
+from guru.translate import build_translator
+from guru.tts import NullTts, PiperTts
 
 SAMPLE_RATE = 16000
 
@@ -72,15 +74,17 @@ class RssSampler:
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
+        import psutil
+
         while not self._stop.is_set():
             try:
                 rss = self._proc.memory_info().rss / 1e6
                 self.peak_mb = max(self.peak_mb, rss)
-            except Exception:  # pragma: no cover
+            except (OSError, psutil.Error):  # pragma: no cover
                 return
             self._stop.wait(self._interval)
 
-    def __enter__(self) -> "RssSampler":
+    def __enter__(self) -> Self:
         self._thread.start()
         return self
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import statistics
 import time
 from pathlib import Path
@@ -27,6 +28,7 @@ import httpx
 import websockets
 
 ROOT = Path(__file__).resolve().parent.parent
+log = logging.getLogger(__name__)
 
 
 class Student:
@@ -148,8 +150,8 @@ async def main(args: argparse.Namespace) -> int:
                 for st in victims:
                     try:
                         await st.ws.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except (RuntimeError, websockets.exceptions.WebSocketException):
+                        log.debug("student websocket was already closed", exc_info=True)
                     if st.task:
                         st.task.cancel()
                     fresh = await connect_student(base, ws_base, code, students.index(st))

@@ -66,6 +66,25 @@
   <section id="tab-summary" class="hidden"></section>
   <section id="tab-quiz" class="hidden"></section>
   <section id="tab-progress" class="hidden"></section>
+
+  <section id="examPanel" class="card" style="margin-top:1rem">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">পরীক্ষা</h2>
+      <span class="pill" id="examStatus">পরীক্ষায় যোগ দিন</span>
+    </div>
+    <div class="row" style="align-items:flex-end;margin-top:.6rem">
+      <div style="flex:1;min-width:190px">
+        <label for="examIdInput">পরীক্ষার আইডি</label>
+        <input id="examIdInput" autocomplete="off" placeholder="শিক্ষকের দেওয়া আইডি" maxlength="40">
+      </div>
+      <button class="primary small" id="examJoinBtn">পরীক্ষায় যোগ দিন</button>
+    </div>
+    <p id="examError" class="muted" role="alert" style="color:#ff9492"></p>
+    <div id="examTimerBox" class="metrics" style="margin-top:.6rem" hidden></div>
+    <div id="examPaperBox" style="margin-top:.7rem"></div>
+    <div id="examQuestions" style="margin-top:.7rem"></div>
+    <button class="primary" id="examSubmitBtn" style="margin-top:.8rem" disabled>উত্তর জমা দিন</button>
+  </section>
 </main>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

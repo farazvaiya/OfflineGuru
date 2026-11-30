@@ -35,8 +35,13 @@ from pydantic import BaseModel, Field
 
 from .. import net
 from ..asr import WhisperAsr
-from ..audio import MicCapture, WavSource
-from ..bilingual import BidirectionalPiperTts, BidirectionalTranslator, language_pair
+from ..audio import WavSource, create_capture
+from ..bilingual import (
+    BidirectionalPiperTts,
+    BidirectionalTranslator,
+    NullBidirectionalTts,
+    language_pair,
+)
 from ..bus import EventBus
 from ..config import Settings, load_settings
 from ..education.documents import MAX_BYTES, Chunk, DocumentError, chunk_pages, extract_pages
@@ -44,7 +49,7 @@ from ..education.service import EducationService
 from ..logsafe import install_log_redaction
 from ..pipeline import ClassroomPipeline
 from ..storage import Storage
-from ..tts import NullTts
+from .exam_endpoints import register_exam_endpoints
 
 log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
@@ -78,7 +83,7 @@ class AppContext:
     pipeline: ClassroomPipeline
     education: EducationService
     session_id: str | None = None
-    capture: MicCapture | None = None
+    capture: Any | None = None  # AudioCapture imported lazily in create_app
     wav_task: asyncio.Task | None = None
     model_status: dict[str, Any] = field(default_factory=dict)
     started_at: float = field(default_factory=time.time)
@@ -117,9 +122,17 @@ class GenerateQuizBody(BaseModel):
     use_documents: bool = True
 
 
+class GenerateSummaryBody(BaseModel):
+    use_documents: bool = True
+
+
 class MaterialBody(BaseModel):
     status: str | None = Field(default=None, pattern="^(draft|approved|archived)$")
     content: dict[str, Any] | None = None
+
+
+class GlossaryBody(BaseModel):
+    entries: list[dict[str, str]] = Field(default_factory=list)
 
 
 class OverrideBody(BaseModel):
@@ -134,6 +147,27 @@ class JoinBody(BaseModel):
 class AnswerBody(BaseModel):
     question_id: str = Field(min_length=1, max_length=40)
     answer: str = Field(max_length=2000)
+
+
+class ExamPaperUploadBody(BaseModel):
+    filename: str = Field(min_length=1, max_length=120)
+
+
+class CreateExamBody(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    duration_min: int = Field(ge=1, le=480)
+    paper_id: str = Field(min_length=1, max_length=40)
+
+
+class StartExamBody(BaseModel):
+    pass
+
+
+class SubmitExamAnswerBody(BaseModel):
+    exam_id: str = Field(min_length=1, max_length=40)
+    question_id: str = Field(min_length=1, max_length=40)
+    answer: str = Field(max_length=2000)
+    student_online: bool = Field(default=False)
 
 
 def _configure_logging(data_dir: Path) -> None:
@@ -185,12 +219,18 @@ def _load_models(ctx: AppContext) -> None:
 
 
 def _forget_session_audio(storage: Storage, tts: Any, session_id: str) -> int:
-    """Drop cached TTS audio for a session's captions (files keyed by text hash)."""
-    texts = [s.get("bn", "") for s in storage.list_segments(session_id)]
+    """Drop cached TTS audio for a session's captions (files keyed by text hash).
+    Purges cache entries for bn, en, and translated_text fields."""
+    texts = []
+    for s in storage.list_segments(session_id):
+        for column in ("bn", "en", "translated_text"):
+            val = s.get(column, "")
+            if val:
+                texts.append(val)
     return tts.forget_cached(texts)
 
 
-def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[str, Any]], int]:
+def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[str, Any]], int, bool]:
     """Return chunk rows for storage, each with its Bangla side where possible.
 
     Chunks that are already Bangla are their own ``text_bn``. English chunks are
@@ -205,14 +245,14 @@ def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[s
         if _BANGLA_RE.search(chunk.text):
             row["text_bn"] = chunk.text
     if not ctx.settings.education.bilingual_index:
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
 
     pending = [i for i, c in enumerate(chunks) if rows[i]["text_bn"] is None and c.text.strip()]
     if not pending:
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
     if not getattr(ctx.translator, "available", False):
         log.info("bilingual indexing skipped: translation model unavailable")
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
 
     started = time.monotonic()
     chars = 0
@@ -236,7 +276,8 @@ def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[s
         for index, translated in zip(batch, translations):
             if translated.text and not translated.skipped:
                 rows[index]["text_bn"] = translated.text
-    return rows, sum(1 for r in rows if r["text_bn"])
+    truncated = chars > BILINGUAL_CHAR_BUDGET or (time.monotonic() - started) > BILINGUAL_TIME_BUDGET_S
+    return rows, sum(1 for r in rows if r["text_bn"]), truncated
 
 
 def _purge_expired(storage: Storage, settings: Settings, data_dir: Path, tts: Any) -> None:
@@ -267,7 +308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     asr = WhisperAsr(settings)
     translator = BidirectionalTranslator(settings)
-    tts = BidirectionalPiperTts(settings) if settings.tts.enabled else NullTts()
+    tts = BidirectionalPiperTts(settings) if settings.tts.enabled else NullBidirectionalTts()
     pipeline = ClassroomPipeline(settings, bus, storage, asr, translator, tts)
     education = EducationService(settings, storage, translator)
 
@@ -473,8 +514,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if ctx.pipeline.status == "running":
             raise HTTPException(409, "Already running")
         ctx.session_id = session_id
-        if body.hotwords is not None and hasattr(ctx.asr, "cfg"):
-            ctx.asr.cfg.hotwords = body.hotwords.strip()[:300]
         wav_path: Path | None = None
         if body.capture == "wav":
             candidate = body.wav_path or settings.audio.input_wav
@@ -493,10 +532,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception as exc:
                 raise HTTPException(503, f"Translation/TTS direction unavailable: {exc}") from exc
 
-        ctx.pipeline.start(session_id, asyncio.get_running_loop())
+        hotwords = body.hotwords.strip()[:300] if body.hotwords else ""
+        ctx.pipeline.start(session_id, asyncio.get_running_loop(), hotwords=hotwords)
         load_errors = {k: v for k, v in ctx.model_status.items() if not v.get("loaded")}
         if body.capture == "mic":
-            cap = MicCapture(device=settings.audio.device, sample_rate=settings.audio.sample_rate)
+            base_cap = create_capture(
+                device=settings.audio.device,
+                sample_rate=settings.audio.sample_rate,
+                backend=settings.audio.backend,
+            )
+            # Wrap in PushToTalkCapture if mic_mode is push_to_talk
+            mic_mode = getattr(settings.audio, "mic_mode", "hands_free")
+            if mic_mode == "push_to_talk":
+                from ..audio import PushToTalkCapture
+                cap = PushToTalkCapture(base_cap)
+            else:
+                cap = base_cap
             cap.start(ctx.pipeline.submit_audio)
             ctx.capture = cap
         elif body.capture == "wav":
@@ -538,6 +589,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             log.exception("final summary generation failed")
         return {"pipeline": ctx.pipeline.health(), "session": storage.get_session(session_id)}
 
+    @app.post("/api/teacher/session/{session_id}/mic/press")
+    async def mic_press(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Activate push-to-talk microphone (teacher presses button)."""
+        teacher_session(session_id, x_teacher_token)
+        if ctx.capture is None:
+            raise HTTPException(400, "No active capture")
+        if not hasattr(ctx.capture, "press"):
+            raise HTTPException(400, "Push-to-talk not enabled (mic_mode != push_to_talk)")
+        ctx.capture.press()
+        return {"status": "pressed", "active": True}
+
+    @app.post("/api/teacher/session/{session_id}/mic/release")
+    async def mic_release(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        """Deactivate push-to-talk microphone (teacher releases button)."""
+        teacher_session(session_id, x_teacher_token)
+        if ctx.capture is None:
+            raise HTTPException(400, "No active capture")
+        if not hasattr(ctx.capture, "release"):
+            raise HTTPException(400, "Push-to-talk not enabled (mic_mode != push_to_talk)")
+        ctx.capture.release()
+        return {"status": "released", "active": False}
+
     @app.post("/api/teacher/session/{session_id}/end")
     async def end_session(session_id: str, x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
         teacher_session(session_id, x_teacher_token)
@@ -572,6 +645,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "e2e_ms": storage.metric_summary("e2e_ms", session_id),
             },
             "models": ctx.model_status,
+            "warnings": _health_warnings(ctx),
         }
 
     @app.get("/api/teacher/session/{session_id}/segments")
@@ -588,8 +662,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not seg:
             raise HTTPException(404, "Segment not found")
         teacher_session(seg["session_id"], x_teacher_token)
-        storage.update_segment_text(segment_id, en=body.en, bn=body.bn)
+        # Update both the language-specific fields and the canonical source/translated text
+        source_lang = seg.get("source_language", "en")
+        target_lang = seg.get("target_language", "bn")
+        update_fields = {}
+        if body.en is not None:
+            update_fields["en"] = body.en
+            if source_lang == "en":
+                update_fields["source_text"] = body.en
+            elif target_lang == "en":
+                update_fields["translated_text"] = body.en
+        if body.bn is not None:
+            update_fields["bn"] = body.bn
+            if source_lang == "bn":
+                update_fields["source_text"] = body.bn
+            elif target_lang == "bn":
+                update_fields["translated_text"] = body.bn
+        storage.update_segment(segment_id, **update_fields)
+        
+        # Apply glossary corrections to the edited segment
         updated = storage.get_segment(segment_id) or seg
+        if (
+            ctx.pipeline.status == "running"
+            and ctx.pipeline.session_id == seg["session_id"]
+            and ctx.pipeline._glossary_processor is not None
+        ):
+            translated_text = updated.get("translated_text", "")
+            if translated_text:
+                corrected = ctx.pipeline._glossary_processor.process(translated_text, target_lang)
+                if corrected != translated_text:
+                    storage.update_segment(
+                        segment_id,
+                        en=corrected if target_lang == "en" else updated.get("en", ""),
+                        bn=corrected if target_lang == "bn" else updated.get("bn", ""),
+                        translated_text=corrected,
+                    )
+                    updated = storage.get_segment(segment_id) or updated
+        
         ctx.bus.publish(
             {"type": "segment.updated", "session_id": seg["session_id"], "segment": _public_segment(updated)},
             session_id=seg["session_id"],
@@ -597,10 +706,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"segment": _public_segment(updated)}
 
     @app.post("/api/teacher/session/{session_id}/summary")
-    async def generate_summary(session_id: str,
+    async def generate_summary(session_id: str, body: GenerateSummaryBody = None,
                                 x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
         teacher_session(session_id, x_teacher_token)
-        summary = await asyncio.to_thread(ctx.education.generate_summary, session_id, False)
+        use_docs = body.use_documents if body else True
+        summary = await asyncio.to_thread(ctx.education.generate_summary, session_id, False, use_docs)
         return {"material": _material_meta(storage.get_material(session_id, "summary")),
                 "content": summary}
 
@@ -622,7 +732,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, "kind must be summary or quiz")
         material = storage.get_material(session_id, kind)
         if not material:
-            raise HTTPException(404, "Material not generated yet")
+            # "Not generated yet" is a normal state, not an error: the teacher
+            # console polls this endpoint, and a 404 would show up as a console
+            # error on every poll.
+            return {"id": None, "kind": kind, "status": "none", "content": {}}
         return material
 
     @app.patch("/api/teacher/session/{session_id}/materials/{kind}")
@@ -641,6 +754,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ctx.bus.publish({"type": "materials.updated", "session_id": session_id, "kind": kind,
                          "status": material["status"]}, session_id=session_id)
         return material
+
+    # ------------------------------------------------------------------
+    # glossary (F1: Domain Glossary Override)
+    # ------------------------------------------------------------------
+    @app.get("/api/teacher/session/{session_id}/glossary")
+    async def get_glossary(session_id: str,
+                            x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        glossary = storage.get_glossary(session_id)
+        return {"entries": glossary}
+
+    @app.post("/api/teacher/session/{session_id}/glossary")
+    async def create_glossary(session_id: str, body: GlossaryBody,
+                               x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        mid = storage.upsert_glossary(session_id, body.entries)
+        # Reload pipeline glossary processor and update ASR hotwords
+        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == session_id:
+            await asyncio.to_thread(ctx.pipeline.reload_glossary)
+            updated = await asyncio.to_thread(ctx.pipeline.apply_batch_glossary_correction)
+            return {"material_id": mid, "entries": body.entries, "segments_updated": updated}
+        return {"material_id": mid, "entries": body.entries, "segments_updated": 0}
+
+    @app.patch("/api/teacher/session/{session_id}/glossary")
+    async def update_glossary(session_id: str, body: GlossaryBody,
+                               x_teacher_token: str | None = Header(default=None)) -> dict[str, Any]:
+        teacher_session(session_id, x_teacher_token)
+        mid = storage.upsert_glossary(session_id, body.entries)
+        # Reload pipeline glossary processor and update ASR hotwords
+        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == session_id:
+            await asyncio.to_thread(ctx.pipeline.reload_glossary)
+            updated = await asyncio.to_thread(ctx.pipeline.apply_batch_glossary_correction)
+            return {"material_id": mid, "entries": body.entries, "segments_updated": updated}
+        return {"material_id": mid, "entries": body.entries, "segments_updated": 0}
 
     # ------------------------------------------------------------------
     # teaching documents (Phase 4: local ingestion + retrieval)
@@ -666,10 +813,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 409, f"This session already has {settings.education.max_documents_per_session} documents"
             )
-        declared = int(request.headers.get("content-length") or 0)
+        raw_length = request.headers.get("content-length")
+        declared = 0
+        if raw_length is not None:
+            try:
+                declared = int(raw_length)
+            except ValueError as exc:
+                raise HTTPException(400, "Invalid Content-Length header") from exc
+            if declared < 0:
+                raise HTTPException(400, "Invalid Content-Length header")
         if declared > MAX_BYTES:
             raise HTTPException(413, f"File is larger than {MAX_BYTES // (1024 * 1024)} MB")
-        data = await request.body()
+        chunks: list[bytes] = []
+        streamed_size = 0
+        async for chunk in request.stream():
+            streamed_size += len(chunk)
+            if streamed_size > MAX_BYTES:
+                raise HTTPException(413, f"File is larger than {MAX_BYTES // (1024 * 1024)} MB")
+            chunks.append(chunk)
+        data = b"".join(chunks)
         # One extraction at a time: two concurrent uploads would double the load
         # the ASR thread has to share the interpreter with.
         if not _UPLOAD_LOCK.acquire(blocking=False):
@@ -680,7 +842,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             chunks = await asyncio.to_thread(chunk_pages, pages)
             processing_ms = round((time.perf_counter() - started) * 1000, 1)
             index_started = time.perf_counter()
-            chunk_rows, bilingual = await asyncio.to_thread(_bilingual_chunks, ctx, chunks)
+            chunk_rows, bilingual, bilingual_truncated = await asyncio.to_thread(_bilingual_chunks, ctx, chunks)
             index_ms = round((time.perf_counter() - index_started) * 1000, 1)
         except DocumentError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -700,6 +862,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         session_id=session_id)
         return {"document": doc, "duplicate": not created, "chunks": len(chunks),
                 "processing_ms": processing_ms, "bilingual_chunks": bilingual,
+                "bilingual_truncated": bilingual_truncated,
                 "index_ms": index_ms}
 
     @app.get("/api/teacher/session/{session_id}/documents")
@@ -798,6 +961,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         session = storage.get_session_by_code(body.code)
         if not session:
             raise HTTPException(404, "Class code not found or session ended")
+        # Enforce session join TTL
+        ttl_min = settings.server.session_join_ttl_min
+        if ttl_min > 0:
+            age_min = (time.time() - session["created_at"]) / 60.0
+            if age_min > ttl_min:
+                raise HTTPException(410, f"Session expired (TTL {ttl_min} min exceeded)")
         name = " ".join(body.name.split())[:40]
         if not name:
             raise HTTPException(400, "Please enter your name")
@@ -916,6 +1085,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await _pump(ws, sub, settings.server.heartbeat_s)
         finally:
             ctx.bus.unsubscribe(sub)
+
+    # Register exam endpoints
+    register_exam_endpoints(
+        app,
+        settings,
+        storage,
+        ctx,
+        current_network,
+        teacher_session,
+        student_ctx,
+    )
 
     app.state.ctx = ctx
     return app

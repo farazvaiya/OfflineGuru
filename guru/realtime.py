@@ -25,10 +25,11 @@ Nothing here loads a model, touches the network, or starts a thread.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 import numpy as np
 
@@ -219,6 +220,8 @@ class SpeechWindow:
     Unlike audio.Segmenter this keeps the audio instead of emitting a finished
     segment: the streaming ASR loop needs to re-decode a window that grows while
     the teacher speaks, and to trim it once words are committed.
+
+    Thread-safe: all public methods are protected by a reentrant lock.
     """
 
     def __init__(
@@ -235,9 +238,25 @@ class SpeechWindow:
         self.max_window_s = max(2.0, float(max_window_s))
         self.context_s = max(0.0, float(context_s))
 
-        self._buf = np.zeros(0, dtype=np.float32)
         self._buf_start = 0.0
         self._clock = 0.0  # absolute time of the next sample
+        self._pending = np.zeros(0, dtype=np.float32)
+        self._preroll: deque[tuple[float, np.ndarray]] = deque(
+            maxlen=max(1, self.preroll_frames)
+        )
+        self._in_speech = False
+        self._silence_run = 0
+        self._speech_start = 0.0
+        self._ended = False
+        self._noise_floor = 0.0
+        self.dropped_frames = 0
+        self._lock = threading.RLock()
+        # Pre-allocate a larger buffer to avoid frequent reallocations
+        self._buf_capacity = int(self.max_window_s * SAMPLE_RATE * 1.5)
+        self._buf = np.zeros(self._buf_capacity, dtype=np.float32)
+        self._buf_len = 0
+        self._buf_start = 0.0
+        self._clock = 0.0
         self._pending = np.zeros(0, dtype=np.float32)
         self._preroll: deque[tuple[float, np.ndarray]] = deque(
             maxlen=max(1, self.preroll_frames)
@@ -252,33 +271,41 @@ class SpeechWindow:
     # -- properties ------------------------------------------------------
     @property
     def in_speech(self) -> bool:
-        return self._in_speech
+        with self._lock:
+            return self._in_speech
 
     @property
     def start_time(self) -> float:
-        return self._buf_start
+        with self._lock:
+            return self._buf_start
 
     @property
     def end_time(self) -> float:
-        return self._buf_start + len(self._buf) / SAMPLE_RATE
+        with self._lock:
+            return self._buf_start + self._buf_len / SAMPLE_RATE
 
     @property
     def duration_s(self) -> float:
-        return len(self._buf) / SAMPLE_RATE
+        with self._lock:
+            return self._buf_len / SAMPLE_RATE
 
     @property
     def speech_start(self) -> float:
-        return self._speech_start
+        with self._lock:
+            return self._speech_start
 
     def audio(self) -> np.ndarray:
-        return self._buf
+        """Return a defensive copy of the current audio buffer."""
+        with self._lock:
+            return self._buf[:self._buf_len].copy()
 
     def take_ended(self) -> bool:
         """Return True once after speech has just ended."""
-        if self._ended:
-            self._ended = False
-            return True
-        return False
+        with self._lock:
+            if self._ended:
+                self._ended = False
+                return True
+            return False
 
     # -- input -----------------------------------------------------------
     @staticmethod
@@ -291,12 +318,18 @@ class SpeechWindow:
         """Consume float32 audio; return (speech_started, speech_ended)."""
         if samples.dtype != np.float32:
             samples = samples.astype(np.float32, copy=False)
-        if samples.size:
-            self._pending = (
-                np.concatenate([self._pending, samples])
-                if self._pending.size
-                else samples
-            )
+        
+        with self._lock:
+            if samples.size:
+                # Append to pending buffer
+                if self._pending.size:
+                    new_pending = np.zeros(self._pending.size + samples.size, dtype=np.float32)
+                    new_pending[:self._pending.size] = self._pending
+                    new_pending[self._pending.size:] = samples
+                    self._pending = new_pending
+                else:
+                    self._pending = samples.copy()
+        
         started = ended = False
         n = len(self._pending) // FRAME_SAMPLES
         for i in range(n):
@@ -307,52 +340,82 @@ class SpeechWindow:
             started = started or s
             ended = ended or e
         if n:
-            self._pending = self._pending[n * FRAME_SAMPLES :]
+            with self._lock:
+                self._pending = self._pending[n * FRAME_SAMPLES :].copy()
         return started, ended
 
     def _feed_frame(self, frame: np.ndarray, frame_start: float) -> tuple[bool, bool]:
         rms = self.rms(frame)
-        if not self._in_speech and rms < self.vad_threshold:
-            self._noise_floor = (
-                0.9 * self._noise_floor + 0.1 * rms if self._noise_floor else rms
-            )
-        self._noise_floor = min(self._noise_floor, self.vad_threshold)
-        trigger = max(self.vad_threshold, self._noise_floor * 2.5)
+        with self._lock:
+            if not self._in_speech and rms < self.vad_threshold:
+                self._noise_floor = (
+                    0.9 * self._noise_floor + 0.1 * rms if self._noise_floor else rms
+                )
+            self._noise_floor = min(self._noise_floor, self.vad_threshold)
+            trigger = max(self.vad_threshold, self._noise_floor * 2.5)
 
-        if not self._in_speech:
-            self._preroll.append((frame_start, frame))
-            if rms < trigger:
-                return False, False
-            # Speech starts: seed the buffer with the pre-roll.
-            frames = list(self._preroll)
-            self._buf = np.concatenate([f for _, f in frames]) if frames else frame.copy()
-            self._buf_start = frames[0][0] if frames else frame_start
-            self._speech_start = frame_start
-            self._in_speech = True
-            self._silence_run = 0
-            self._preroll.clear()
-            return True, False
+            if not self._in_speech:
+                self._preroll.append((frame_start, frame.copy()))
+                if rms < trigger:
+                    return False, False
+                # Speech starts: seed the buffer with the pre-roll.
+                frames = list(self._preroll)
+                if frames:
+                    total_len = sum(len(f) for _, f in frames)
+                    new_capacity = max(self._buf_capacity, total_len)
+                    self._buf = np.zeros(new_capacity, dtype=np.float32)
+                    self._buf_capacity = new_capacity
+                    self._buf_len = total_len
+                    offset = 0
+                    for _, f in frames:
+                        self._buf[offset:offset+len(f)] = f
+                        offset += len(f)
+                    self._buf_start = frames[0][0]
+                else:
+                    new_capacity = max(self._buf_capacity, len(frame))
+                    self._buf = np.zeros(new_capacity, dtype=np.float32)
+                    self._buf_capacity = new_capacity
+                    self._buf_len = len(frame)
+                    self._buf[:self._buf_len] = frame
+                    self._buf_start = frame_start
+                self._speech_start = frame_start
+                self._in_speech = True
+                self._silence_run = 0
+                self._preroll.clear()
+                return True, False
 
-        self._buf = np.concatenate([self._buf, frame])
-        if rms < trigger * 0.8:
-            self._silence_run += 1
-        else:
-            self._silence_run = 0
+            # Append frame to buffer using pre-allocated buffer
+            if self._buf_len + len(frame) > self._buf_capacity:
+                # Need to grow buffer
+                new_capacity = max(self._buf_capacity * 2, self._buf_len + len(frame))
+                new_buf = np.zeros(new_capacity, dtype=np.float32)
+                new_buf[:self._buf_len] = self._buf[:self._buf_len]
+                self._buf = new_buf
+                self._buf_capacity = new_capacity
+            self._buf[self._buf_len:self._buf_len + len(frame)] = frame
+            self._buf_len += len(frame)
 
-        if self._silence_run >= self.silence_frames_needed:
-            self._in_speech = False
-            self._ended = True
-            self._silence_run = 0
-            return False, True
-        self._cap_window()
-        return False, False
+            if rms < trigger * 0.8:
+                self._silence_run += 1
+            else:
+                self._silence_run = 0
+
+            if self._silence_run >= self.silence_frames_needed:
+                self._in_speech = False
+                self._ended = True
+                self._silence_run = 0
+                return False, True
+            self._cap_window()
+            return False, False
 
     def _cap_window(self) -> None:
-        max_samples = int(self.max_window_s * SAMPLE_RATE)
-        if len(self._buf) > max_samples:
-            drop = len(self._buf) - max_samples
-            self._buf = self._buf[drop:]
-            self._buf_start += drop / SAMPLE_RATE
+        with self._lock:
+            max_samples = int(self.max_window_s * SAMPLE_RATE)
+            if self._buf_len > max_samples:
+                drop = self._buf_len - max_samples
+                self._buf[:self._buf_len - drop] = self._buf[drop:self._buf_len]
+                self._buf_len -= drop
+                self._buf_start += drop / SAMPLE_RATE
 
     # -- maintenance -----------------------------------------------------
     def trim_to(self, time_s: float) -> None:
@@ -361,20 +424,23 @@ class SpeechWindow:
         The cut is clamped to the end of the buffer: a timestamp that runs past
         the audio we actually hold must never move the window's clock forward.
         """
-        cut = max(self._buf_start, float(time_s) - self.context_s)
-        cut = min(cut, self.end_time)
-        n = int((cut - self._buf_start) * SAMPLE_RATE)
-        if 0 < n < len(self._buf):
-            self._buf = self._buf[n:]
-            self._buf_start = cut
+        with self._lock:
+            cut = max(self._buf_start, float(time_s) - self.context_s)
+            cut = min(cut, self.end_time)
+            n = int((cut - self._buf_start) * SAMPLE_RATE)
+            if 0 < n < self._buf_len:
+                self._buf[:self._buf_len - n] = self._buf[n:self._buf_len]
+                self._buf_len -= n
+                self._buf_start = cut
 
     def reset(self) -> None:
-        self._buf = np.zeros(0, dtype=np.float32)
-        self._buf_start = self._clock
-        self._in_speech = False
-        self._silence_run = 0
-        self._ended = False
-        self._preroll.clear()
+        with self._lock:
+            self._buf_len = 0
+            self._buf_start = self._clock
+            self._in_speech = False
+            self._silence_run = 0
+            self._ended = False
+            self._preroll.clear()
 
     def rebase(self, frontier: float, keep_context: bool = True) -> float:
         """Drop audio before ``frontier`` but keep everything after it.
@@ -393,26 +459,28 @@ class SpeechWindow:
 
         Returns the number of seconds of audio retained.
         """
-        end = self.end_time
-        cut = float(frontier)
-        if keep_context:
-            cut -= self.context_s
-        cut = min(max(cut, self._buf_start), end)
-        n = int(round((cut - self._buf_start) * SAMPLE_RATE))
-        if n <= 0:
-            pass  # the whole buffer is newer than the frontier: keep all of it
-        elif n < len(self._buf):
-            self._buf = self._buf[n:].copy()
-        else:
-            self._buf = np.zeros(0, dtype=np.float32)
-        self._buf_start = cut
-        # Audio that survived is un-decoded speech; keep the VAD in its current
-        # state so it does not need a fresh trigger to re-enter speech.
-        self._in_speech = bool(self._buf.size)
-        self._silence_run = 0
-        self._ended = False
-        self._preroll.clear()
-        return float(self._buf.size) / SAMPLE_RATE
+        with self._lock:
+            end = self.end_time
+            cut = float(frontier)
+            if keep_context:
+                cut -= self.context_s
+            cut = min(max(cut, self._buf_start), end)
+            n = round((cut - self._buf_start) * SAMPLE_RATE)
+            if n <= 0:
+                pass  # the whole buffer is newer than the frontier: keep all of it
+            elif n < self._buf_len:
+                self._buf[:self._buf_len - n] = self._buf[n:self._buf_len]
+                self._buf_len -= n
+            else:
+                self._buf_len = 0
+            self._buf_start = cut
+            # Audio that survived is un-decoded speech; keep the VAD in its current
+            # state so it does not need a fresh trigger to re-enter speech.
+            self._in_speech = bool(self._buf_len)
+            self._silence_run = 0
+            self._ended = False
+            self._preroll.clear()
+            return float(self._buf_len) / SAMPLE_RATE
 
 
 # ---------------------------------------------------------------------------

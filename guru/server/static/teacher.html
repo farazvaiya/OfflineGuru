@@ -120,6 +120,7 @@
           <h2 style="margin:0">সারসংক্ষেপ</h2>
           <div class="row">
             <button class="ghost small" id="genSummaryBtn">নতুন করে তৈরি করুন</button>
+            <button class="ghost small" id="genSummaryFromDocsBtn">📄 ডক্স থেকে তৈরি</button>
             <button class="primary small" id="approveSummaryBtn" disabled>অনুমোদন দিন</button>
           </div>
         </div>
@@ -131,7 +132,8 @@
           <h2 style="margin:0">কুইজ</h2>
           <div class="row">
             <select id="quizCount" style="width:auto"><option>3</option><option selected>5</option><option>8</option></select>
-            <button class="ghost small" id="genQuizBtn">তৈরি করুন</button>
+            <button class="ghost small" id="genQuizBtn">তैयারি করুন</button>
+            <button class="ghost small" id="genQuizFromDocsBtn">📄 ডক্স থেকে তৈরি</button>
             <button class="primary small" id="approveQuizBtn" disabled>অনুমোদন দিন</button>
           </div>
         </div>
@@ -149,7 +151,7 @@
         ফাইল শুধু আপনার ল্যাপটপে থাকে — কোনো ইন্টারনেট বা ক্লাউডে যায় না।
       </p>
       <div class="row">
-        <input type="file" id="docInput" accept=".pdf,.pptx,.txt,.md" style="max-width:300px">
+        <input type="file" id="docInput" accept=".pdf,.pptx,.docx,.txt,.md" style="max-width:300px">
         <button class="ghost small" id="docUploadBtn">আপলোড করুন</button>
       </div>
       <div id="docBox" class="muted" style="margin-top:.6rem">এখনো কোনো উপকরণ নেই।</div>
@@ -158,6 +160,38 @@
         <button class="ghost small" id="docSearchBtn">খুঁজুন</button>
       </div>
       <div id="docSearchBox" class="muted" style="margin-top:.4rem;font-size:.85rem"></div>
+      <div id="bilingualWarnBox" class="muted" style="margin-top:.4rem;font-size:.85rem;display:none"></div>
+    </div>
+
+    <div class="card" id="examPanel">
+      <div class="row" style="justify-content:space-between">
+        <h2 style="margin:0">পরীক্ষা মোড</h2>
+        <span class="pill" id="examPaperStatus">কোনো পত্র নেই</span>
+      </div>
+      <p class="muted" style="font-size:.85rem;margin:.3rem 0 .6rem">
+        পরীক্ষার পত্র আপলোড করে সময় ঠিক করুন। শিক্ষার্থীরা পরীক্ষা শুরু হওয়ার পর পত্রটি দেখতে পাবে।
+      </p>
+      <div class="row" style="align-items:flex-end">
+        <div style="flex:1;min-width:210px">
+          <label for="examPaperFile">পরীক্ষার পত্র (PDF / TXT / MD / DOCX)</label>
+          <input type="file" id="examPaperFile" accept=".pdf,.txt,.md,.docx,.png,.jpg,.jpeg,.webp">
+        </div>
+        <button class="ghost small" id="examPaperUploadBtn">পত্র আপলোড করুন</button>
+      </div>
+      <div class="row" style="align-items:flex-end;margin-top:.6rem">
+        <div style="flex:1;min-width:210px">
+          <label for="examTitle">পরীক্ষার শিরোনাম</label>
+          <input id="examTitle" value="ক্লাস পরীক্ষা" maxlength="120">
+        </div>
+        <div style="width:150px">
+          <label for="examDuration">সময় (মিনিট)</label>
+          <input id="examDuration" type="number" min="1" max="480" value="30">
+        </div>
+        <button class="primary small" id="examCreateBtn" disabled>পরীক্ষা তৈরি করুন</button>
+      </div>
+      <p id="examError" class="muted" role="alert" style="color:#ff9492"></p>
+      <h3>পরীক্ষার তালিকা ও ফলাফল</h3>
+      <div id="examList" class="muted">এখনো কোনো পরীক্ষা তৈরি হয়নি।</div>
     </div>
 
     <div class="card">

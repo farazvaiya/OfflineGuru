@@ -90,6 +90,7 @@ async def run(seconds: float) -> int:
     import soundfile as sf
 
     from guru.asr import WhisperAsr
+    from guru.bilingual import BidirectionalPiperTts, BidirectionalTranslator
     from guru.bus import EventBus
     from guru.config import load_settings
     from guru.education.service import EducationService
@@ -122,11 +123,19 @@ async def run(seconds: float) -> int:
     asr = WhisperAsr(settings)
     translator = MarianTranslator(settings)
     tts = PiperTts(settings)
+    bi_translator = BidirectionalTranslator(settings)
+    bi_tts = BidirectionalPiperTts(settings)
     pipeline = ClassroomPipeline(settings, bus, storage, asr, translator, tts)
     education = EducationService(settings, storage, translator)
 
     print("loading models from disk (no network allowed)…")
-    for name, model in (("asr", asr), ("translator", translator), ("tts", tts)):
+    for name, model in (
+        ("asr", asr),
+        ("translator", translator),
+        ("tts", tts),
+        ("bi_translator", bi_translator),
+        ("bi_tts", bi_tts),
+    ):
         try:
             model.load()
             print(f"  {name}: loaded")

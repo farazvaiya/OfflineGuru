@@ -102,16 +102,20 @@ class WhisperAsr:
                 raise ModelUnavailable(f"ASR model not found at {path}")
             from faster_whisper import WhisperModel
 
+            # CUDA acceleration (opt-in via config)
+            device = "cuda" if self.cfg.cuda else "cpu"
+            compute_type = self.cfg.cuda_compute_type if self.cfg.cuda else self.cfg.compute_type
+
             t0 = time.perf_counter()
             model = WhisperModel(
                 str(path),
-                device="cpu",
-                compute_type=self.cfg.compute_type,
+                device=device,
+                compute_type=compute_type,
                 cpu_threads=self.cfg.cpu_threads,
                 local_files_only=True,
             )
             self._models[path] = model
-            log.info("ASR loaded in %.0f ms (%s)", (time.perf_counter() - t0) * 1000, path)
+            log.info("ASR loaded in %.0f ms (%s) on %s", (time.perf_counter() - t0) * 1000, path, device)
             return model
 
     def load(self, language: str | None = None) -> None:

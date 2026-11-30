@@ -6,13 +6,23 @@ or independently verified test set. Results are regression/profiling evidence,
 not acceptance evidence for translation quality.
 """
 from __future__ import annotations
-import argparse, io, json, statistics, sys, time, wave
+
+import argparse
+import io
+import json
+import statistics
+import sys
+import time
+import wave
 from pathlib import Path
+
 import psutil
+
 ROOT=Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(ROOT))
 from guru.bilingual import BidirectionalPiperTts, BidirectionalTranslator
 from guru.config import load_settings
+
 
 def pct(values,p):
     a=sorted(values)

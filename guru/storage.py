@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS answers (
     quiz_id TEXT NOT NULL,
     student_id TEXT NOT NULL,
     question_id TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'general',
     answer TEXT NOT NULL,
     is_correct INTEGER,
     score REAL,
@@ -184,6 +185,7 @@ class Storage:
         self._migrate_token_hashes()
         self._migrate_document_columns()
         self._migrate_segment_columns()
+        self._migrate_answer_columns()
 
     def _migrate_token_hashes(self) -> None:
         """Move any plaintext credential from the older schema into a hash.
@@ -251,6 +253,16 @@ class Storage:
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(doc_chunks)")}
             if "text_bn" not in cols:
                 self._conn.execute("ALTER TABLE doc_chunks ADD COLUMN text_bn TEXT")
+                self._conn.commit()
+
+    def _migrate_answer_columns(self) -> None:
+        """Add the answer topic used to keep topic statistics idempotent."""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(answers)")}
+            if "topic" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE answers ADD COLUMN topic TEXT NOT NULL DEFAULT 'general'"
+                )
                 self._conn.commit()
 
     # -- sessions --------------------------------------------------------
@@ -377,17 +389,51 @@ class Storage:
         self.update_segment(segment_id, **fields)
 
     def override_answer(self, answer_id: str, is_correct: bool) -> dict[str, Any] | None:
-        """Teacher correction of an automatically graded answer."""
+        """Teacher correction of an automatically graded answer.
+        Recalculates topic_stats for the affected student/session."""
         with self._lock:
             row = self._conn.execute("SELECT * FROM answers WHERE id=?", (answer_id,)).fetchone()
             if not row:
                 return None
+            old_correct = row["is_correct"]
+            session_id = row["session_id"]
+            student_id = row["student_id"]
+            question_id = row["question_id"]
+            
+            # Get the question's topic from the quiz
+            quiz = self.get_material(session_id, "quiz")
+            topic = "general"
+            if quiz:
+                for q in quiz.get("content", {}).get("questions", []):
+                    if q.get("id") == question_id:
+                        topic = q.get("topic", "general")
+                        break
+            
+            # Update the answer
             self._conn.execute(
                 "UPDATE answers SET is_correct=?, teacher_override=1, needs_review=0 WHERE id=?",
                 (1 if is_correct else 0, answer_id),
             )
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM answers WHERE id=?", (answer_id,)).fetchone()
+            
+            # Recalculate topic_stats if the correctness changed
+            if old_correct != (1 if is_correct else 0):
+                if old_correct is not None:
+                    # Decrement old stats
+                    self._conn.execute(
+                        "UPDATE topic_stats SET attempts=attempts-1, correct=correct-? WHERE session_id=? AND student_id=? AND topic=?",
+                        (1 if old_correct else 0, session_id, student_id, topic),
+                    )
+                # Increment new stats
+                self._conn.execute(
+                    "INSERT INTO topic_stats (session_id, student_id, topic, attempts, correct, updated_at)"
+                    " VALUES (?,?,?,1,?,?)"
+                    " ON CONFLICT(session_id, student_id, topic) DO UPDATE SET "
+                    " attempts=attempts+1, correct=correct+excluded.correct, updated_at=excluded.updated_at",
+                    (session_id, student_id, topic, 1 if is_correct else 0, _now()),
+                )
+                self._conn.commit()
         return dict(updated) if updated else None
 
     def get_segment(self, segment_id: str) -> dict[str, Any] | None:
@@ -461,6 +507,22 @@ class Storage:
                 )
             self._conn.commit()
             return cur.rowcount > 0
+
+    # -- glossary helpers (uses materials table with kind="glossary") ---
+    def get_glossary(self, session_id: str) -> list[dict[str, Any]]:
+        """Return glossary entries for a session."""
+        material = self.get_material(session_id, "glossary")
+        if not material:
+            return []
+        return material.get("content", {}).get("entries", [])
+
+    def upsert_glossary(self, session_id: str, entries: list[dict[str, Any]]) -> str:
+        """Upsert glossary entries for a session."""
+        return self.upsert_material(
+            session_id, "glossary",
+            {"entries": entries},
+            status="approved",
+        )
 
     # -- students --------------------------------------------------------
     def add_student(self, session_id: str, name: str) -> dict[str, Any]:
@@ -590,14 +652,34 @@ class Storage:
 
     # -- answers ---------------------------------------------------------
     def save_answer(self, **fields: Any) -> str:
-        aid = uuid.uuid4().hex[:12]
+        """Insert or update an answer and its topic statistics atomically.
+
+        ``answers`` is unique on ``(quiz_id, student_id, question_id)``. The
+        topic aggregate is therefore adjusted from the prior answer state: a
+        resubmission does not add another attempt, while a changed grade moves
+        the correct counter by the appropriate delta.
+        """
+        topic = str(fields.pop("topic", "general") or "general")
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, topic, is_correct FROM answers"
+                " WHERE quiz_id=? AND student_id=? AND question_id=?",
+                (
+                    fields["quiz_id"],
+                    fields["student_id"],
+                    fields["question_id"],
+                ),
+            ).fetchone()
+            aid = existing["id"] if existing else uuid.uuid4().hex[:12]
+            old_topic = existing["topic"] if existing else None
+            old_correct = existing["is_correct"] if existing else None
             self._conn.execute(
-                "INSERT INTO answers (id, session_id, quiz_id, student_id, question_id, answer,"
+                "INSERT INTO answers (id, session_id, quiz_id, student_id, question_id, topic, answer,"
                 " is_correct, score, feedback, needs_review, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(quiz_id, student_id, question_id) DO UPDATE SET"
-                " answer=excluded.answer, is_correct=excluded.is_correct, score=excluded.score,"
+                " topic=excluded.topic, answer=excluded.answer, is_correct=excluded.is_correct,"
+                " score=excluded.score, "
                 " feedback=excluded.feedback, needs_review=excluded.needs_review, created_at=excluded.created_at",
                 (
                     aid,
@@ -605,6 +687,7 @@ class Storage:
                     fields["quiz_id"],
                     fields["student_id"],
                     fields["question_id"],
+                    topic,
                     fields["answer"],
                     fields.get("is_correct"),
                     fields.get("score"),
@@ -613,8 +696,72 @@ class Storage:
                     _now(),
                 ),
             )
+            new_correct = fields.get("is_correct")
+            if new_correct is not None:
+                self._adjust_topic_stat(
+                    session_id=fields["session_id"],
+                    student_id=fields["student_id"],
+                    old_topic=old_topic,
+                    old_correct=old_correct,
+                    new_topic=topic,
+                    new_correct=bool(new_correct),
+                )
             self._conn.commit()
         return aid
+
+    def _adjust_topic_stat(
+        self,
+        session_id: str,
+        student_id: str,
+        old_topic: str | None,
+        old_correct: bool | None,
+        new_topic: str,
+        new_correct: bool,
+    ) -> None:
+        """Apply an answer-level delta to the topic aggregate.
+
+        The insert path records one attempt. On conflict the attempt count is
+        unchanged and only a changed grade changes ``correct``. If the topic
+        itself changed, the old topic is adjusted down and the new topic up.
+        """
+        old_counted = old_correct is not None
+        if old_topic == new_topic:
+            attempt_delta = 1 - int(old_counted)
+            correct_delta = (
+                int(new_correct) - int(bool(old_correct))
+                if old_counted
+                else int(new_correct)
+            )
+            topics = [(new_topic, attempt_delta, correct_delta)]
+        else:
+            topics = [
+                (
+                    old_topic,
+                    -int(old_counted),
+                    -int(bool(old_correct)) if old_counted else 0,
+                ),
+                (new_topic, 1, int(new_correct)),
+            ]
+
+        for topic_name, attempt_delta, correct_delta in topics:
+            if not topic_name or (attempt_delta == 0 and correct_delta == 0):
+                continue
+            self._conn.execute(
+                "INSERT INTO topic_stats (session_id, student_id, topic, attempts, correct, updated_at)"
+                " VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(session_id, student_id, topic) DO UPDATE SET"
+                " attempts=attempts+?, correct=correct+?, updated_at=excluded.updated_at",
+                (
+                    session_id,
+                    student_id,
+                    topic_name,
+                    max(0, attempt_delta),
+                    max(0, correct_delta),
+                    _now(),
+                    attempt_delta,
+                    correct_delta,
+                ),
+            )
 
     def get_answer_by_id(self, answer_id: str) -> dict[str, Any] | None:
         with self._lock:

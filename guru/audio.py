@@ -3,6 +3,10 @@
 The segmenter is deliberately pure logic (no threads, no I/O) so it can be unit
 tested with synthetic audio.  Capture back-ends only produce 16 kHz mono
 ``float32`` frames.
+
+This module also provides a factory for cross-platform audio capture backends:
+- SoundDeviceCapture: cross-platform via python-sounddevice (PortAudio)
+- AreCapture: Linux-only via arecord subprocess (legacy)
 """
 
 from __future__ import annotations
@@ -23,6 +27,29 @@ log = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
+
+# Re-export from audio_backends for backward compatibility
+from .audio_backends import (
+    AreCapture,
+    AudioCapture,
+    SoundDeviceCapture,
+    create_capture,
+)
+
+__all__ = [
+    "FRAME_MS",
+    "FRAME_SAMPLES",
+    "SAMPLE_RATE",
+    "AreCapture",
+    "AudioCapture",
+    "MicCapture",
+    "PushToTalkCapture",
+    "Segment",
+    "Segmenter",
+    "SoundDeviceCapture",
+    "WavSource",
+    "create_capture",
+]
 
 
 @dataclass
@@ -173,6 +200,52 @@ class Segmenter:
         return np.concatenate(self._frames)
 
 
+class PushToTalkCapture:
+    """Wrapper for push-to-talk microphone mode.
+
+    In push-to-talk mode, audio is only forwarded to the pipeline when the
+    teacher holds a button/key. This class wraps any AudioCapture backend
+    and gates the audio flow based on an external trigger.
+    """
+
+    def __init__(self, backend: AudioCapture) -> None:
+        self._backend = backend
+        self._active = False
+        self._callback: Callable[[np.ndarray], None] | None = None
+        self._lock = threading.Lock()
+
+    def start(self, callback: Callable[[np.ndarray], None]) -> None:
+        """Start the underlying capture but don't forward audio until pressed."""
+        self._callback = callback
+        self._backend.start(self._internal_callback)
+
+    def _internal_callback(self, audio: np.ndarray) -> None:
+        """Internal callback that gates audio based on push-to-talk state."""
+        if self._active and self._callback is not None:
+            self._callback(audio)
+
+    def press(self) -> None:
+        """Start forwarding audio (teacher presses push-to-talk button)."""
+        with self._lock:
+            self._active = True
+
+    def release(self) -> None:
+        """Stop forwarding audio (teacher releases push-to-talk button)."""
+        with self._lock:
+            self._active = False
+
+    def stop(self) -> None:
+        """Stop the underlying capture."""
+        self._backend.stop()
+
+    def is_running(self) -> bool:
+        return self._backend.is_running()
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+
 class WavSource:
     """Replay a WAV/FLAC file at real-time pace (testing and offline demos)."""
 
@@ -267,8 +340,8 @@ class MicCapture:
             if remaining:
                 self._stderr_tail = (self._stderr_tail + remaining)[-4096:]
                 log.debug("stderr drainer final %d bytes", len(remaining))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("stderr drainer final read failed", exc_info=exc)
 
     def _run(self, on_frames: Callable[[np.ndarray], None]) -> None:
         assert self._proc is not None and self._proc.stdout is not None

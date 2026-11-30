@@ -106,9 +106,34 @@ def build_quiz(
     from one carries ``evidence.source = {document, page}``.  Questions are only
     produced where the stored text supports them, so a requested count is never
     padded with invented facts.
+
+    If no transcript segments are available, questions are generated from
+    uploaded document passages (document-only mode).
     """
     usable = [s for s in segments if len((s.get("en") or "").strip()) >= min_evidence_chars]
     sentences: list[Sentence] = split_sentences(usable)
+    
+    # Document-only mode: no usable transcript segments
+    if not usable:
+        return _build_quiz_from_passages(passages or (), translator, count, min_evidence_chars)
+    
+    # If we have some transcript but also passages, mix them
+    if passages:
+        # Use passages to augment the quiz
+        pass  # Continue with normal flow below
+    
+    # If we have neither usable transcript nor passages, return empty
+    if not usable and not passages:
+        return {
+            "quiz_id": uuid.uuid4().hex[:8],
+            "questions": [],
+            "insufficient_evidence": True,
+            "note": "Neither the transcript nor the uploaded materials contain enough "
+                    "structured facts for a quiz yet.",
+            "source_segment_ids": [],
+            "source_documents": [],
+            "generated_by": "template-v1",
+        }
 
     # First pass: collect definitional statements. Their terms make far better
     # distractors than arbitrary words from the transcript (which produced
@@ -373,34 +398,156 @@ def _numeric_mcq(s: Sentence, blanked: str, answer: str, others: list[str]) -> d
     }
 
 
+
+
+def _build_quiz_from_passages(
+    passages: Sequence[dict[str, Any]],
+    translator: TranslatorLike,
+    count: int = 5,
+    min_evidence_chars: int = 25,
+) -> dict[str, Any]:
+    """Build a quiz from document passages only (no transcript)."""
+    if not passages:
+        return {
+            "quiz_id": uuid.uuid4().hex[:8],
+            "questions": [],
+            "insufficient_evidence": True,
+            "note": "No uploaded materials available for quiz generation.",
+            "source_segment_ids": [],
+            "source_documents": [],
+            "generated_by": "template-v1",
+        }
+
+    candidates: list[dict[str, Any]] = []
+    used_terms: set[str] = set()
+
+    # Build pool of terms from passages for distractors
+    passage_pool = []
+    for p in passages:
+        text = p.get("text", "")
+        # Extract capitalized terms
+        import re
+        passage_pool.extend(re.findall(r"\b[A-Z][a-z]{3,}\b", text))
+
+    # Generate questions from each passage
+    for passage in passages:
+        text = passage.get("text", "")
+        if len(text) < min_evidence_chars:
+            continue
+
+        # Try to find definitional sentences
+        import re
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) >= 20]
+
+        for sent in sentences:
+            # Try to parse as definition
+            from .transcript_utils import parse_definition
+            # clean_term is defined in this module
+            parsed = parse_definition(sent)
+            if parsed:
+                term = clean_term(parsed[0])
+                definition = parsed[1].strip()
+                if term and len(definition) >= 12 and term.lower() not in used_terms:
+                    distractors = []
+                    for p in passage_pool:
+                        if p.lower() != term.lower():
+                            distractors.append(p)
+                        if len(distractors) >= 3:
+                            break
+                    if len(distractors) >= 2:
+                        candidates.append(_passage_question(passage, sent, distractors, min_chars=0))
+                        used_terms.add(term.lower())
+                        if len(candidates) >= count * 2:
+                            break
+        if len(candidates) >= count * 2:
+            break
+
+    # If we still don't have enough candidates, generate comprehension questions
+    if len(candidates) < count:
+        for passage in passages:
+            text = passage.get("text", "")
+            if len(text) < min_evidence_chars:
+                continue
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) >= 20]
+            for sent in sentences[:2]:  # Max 2 per passage
+                if len(candidates) >= count:
+                    break
+                # Generate comprehension question
+                candidates.append({
+                    "type": "short",
+                    "topic": "comprehension",
+                    "question_en": f"Based on the text, explain: {sent[:100]}...",
+                    "options": [],
+                    "correct_option_id": None,
+                    "answer_text_en": sent,
+                    "rubric_terms": [w for w in sent.split() if len(w) > 4][:5],
+                    "evidence": {
+                        "segment_id": None,
+                        "seq": 0,
+                        "start_s": 0.0,
+                        "quote_en": sent,
+                        "source": passage.get("source", {}),
+                    },
+                    "source_segment_id": None,
+                    "source_document": passage.get("document", ""),
+                    "source_page": passage.get("page", 0),
+                    "difficulty": "understanding",
+                })
+                if len(candidates) >= count:
+                    break
+
+    if not candidates:
+        return {
+            "quiz_id": uuid.uuid4().hex[:8],
+            "questions": [],
+            "insufficient_evidence": True,
+            "note": "Uploaded materials don't contain enough structured facts for a quiz.",
+            "source_segment_ids": [],
+            "source_documents": [],
+            "generated_by": "template-v1",
+        }
+
+    # Select best candidates
+    selected = candidates[:count]
+
+    # Translate
+    strings = []
+    for q in selected:
+        strings.append(q["question_en"])
+        strings.extend(o["en"] for o in q.get("options", []))
+        strings.append(q["answer_text_en"])
+        strings.extend(q.get("rubric_terms", []))
+        strings.append(q["evidence"]["quote_en"])
+
+    from .quiz import _translate_map
+    tmap = _translate_map(translator, strings)
+
+    for i, q in enumerate(selected, start=1):
+        q["id"] = f"q{i}"
+        q["question_bn"] = tmap.get(q["question_en"], "") or q["question_en"]
+        for opt in q.get("options", []):
+            opt["bn"] = tmap.get(opt["en"], "")
+        q["answer_text_bn"] = tmap.get(q["answer_text_en"], "")
+        q["rubric_terms"] = q.get("rubric_terms", [])
+        q["rubric_terms_bn"] = [tmap.get(t, "") for t in q["rubric_terms"]]
+        quote_bn = tmap.get(q["evidence"]["quote_en"], "")
+        q["explanation_en"] = f"The document says: \"{q['evidence']['quote_en']}\""
+        q["explanation_bn"] = f"নথিতে বলা হয়েছে: \"{quote_bn}\"" if quote_bn else q["explanation_en"]
+
+    return {
+        "quiz_id": uuid.uuid4().hex[:8],
+        "questions": selected,
+        "insufficient_evidence": len(selected) < count,
+        "requested_count": count,
+        "generated_by": "template-v1-doc",
+        "source_segment_ids": [],
+        "source_documents": _source_documents(selected),
+    }
+
+
 def public_quiz(quiz: dict[str, Any], reveal: bool = False) -> dict[str, Any]:
     """Strip answer keys before a quiz is shown to students.
 
     ``reveal`` is used only when returning feedback for an already-graded answer.
     """
-    questions = []
-    for q in quiz.get("questions", []):
-        out = {
-            "id": q["id"],
-            "type": q["type"],
-            "topic": q.get("topic", ""),
-            "question_en": q["question_en"],
-            "question_bn": q.get("question_bn", ""),
-            "options": [{"id": o["id"], "en": o["en"], "bn": o.get("bn", "")} for o in q.get("options", [])],
-            "difficulty": q.get("difficulty", "recall"),
-            "evidence": {
-                "start_s": q.get("evidence", {}).get("start_s", 0),
-                "source": q.get("evidence", {}).get("source"),
-            },
-        }
-        if reveal:
-            out["correct_option_id"] = q.get("correct_option_id")
-            out["answer_text_en"] = q.get("answer_text_en")
-            out["answer_text_bn"] = q.get("answer_text_bn", "")
-            out["explanation_bn"] = q.get("explanation_bn", "")
-        questions.append(out)
-    return {
-        "quiz_id": quiz.get("quiz_id"),
-        "questions": questions,
-        "insufficient_evidence": quiz.get("insufficient_evidence", False),
-    }
+

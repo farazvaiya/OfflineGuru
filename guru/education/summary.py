@@ -93,6 +93,113 @@ def build_summary(
             "insufficient_content": True,
             "note": "No finalized transcript segments yet.",
         }
+    
+    # If we have transcript segments, use them as primary source
+    if usable:
+        sentences = select_summary_sentences(usable, max_sentences=max_sentences)
+        en_texts = [s.text for s in sentences]
+        bn_texts = _translate(translator, en_texts)
+
+        summary_en = [
+            {"text": s.text, "segment_id": s.segment_id, "start_s": round(s.start_s, 2)}
+            for s in sentences
+        ]
+        summary_bn = [
+            {
+                "text": bn,
+                "segment_id": s.segment_id,
+                "start_s": round(s.start_s, 2),
+                "source_en": s.text,
+            }
+            for s, bn in zip(sentences, bn_texts)
+        ]
+
+        terms = key_terms(usable, limit=8)
+        term_bn = _translate(translator, terms)
+        key_terms_payload = [
+            {"en": t, "bn": b or "", "evidence": _term_evidence(t, usable)}
+            for t, b in zip(terms, term_bn)
+        ]
+
+        # Slide material is appended with its page, after the lecture sentences.
+        doc_points = _document_points(passages or ())
+        for point in doc_points:
+            bn = _translate(translator, [point["text"]])[0]
+            summary_en.append({
+                "text": point["text"], "segment_id": None, "start_s": 0.0,
+                "page": point["page"], "source": point["source"],
+            })
+            summary_bn.append({
+                "text": bn, "segment_id": None, "start_s": 0.0,
+                "page": point["page"], "source": point["source"],
+                "source_en": point["text"],
+            })
+
+        topics = topics_from_segments(usable)
+        evidence_segment_ids = sorted({s.segment_id for s in sentences})
+    else:
+        # Document-only mode: no transcript segments, use document passages
+        doc_points = _document_points(passages or (), limit=max_sentences)
+        if not doc_points:
+            return {
+                "title": session_title,
+                "summary_bn": [],
+                "summary_en": [],
+                "key_terms": [],
+                "topics": [],
+                "sources": [],
+                "evidence_segment_ids": [],
+                "generated_by": "extractive-v1",
+                "insufficient_content": True,
+                "note": "No extractable content from uploaded documents.",
+            }
+        
+        # Extract summary sentences from document points
+        summary_en = []
+        summary_bn = []
+        for point in doc_points:
+            text = point["text"]
+            # Split into sentences and take first few
+            sentences = _split_into_sentences(text)
+            for sent in sentences[:2]:  # Max 2 sentences per point
+                bn = _translate(translator, [sent])[0]
+                summary_en.append({
+                    "text": sent, "segment_id": None, "start_s": 0.0,
+                    "page": point["page"], "source": point["source"],
+                })
+                summary_bn.append({
+                    "text": bn, "segment_id": None, "start_s": 0.0,
+                    "page": point["page"], "source": point["source"],
+                    "source_en": sent,
+                })
+                if len(summary_en) >= max_sentences:
+                    break
+            if len(summary_en) >= max_sentences:
+                break
+        
+        # Extract key terms from document passages
+        all_doc_text = " ".join(p["text"] for p in (passages or ()))
+        doc_terms = _extract_key_terms_from_text(all_doc_text, limit=8)
+        term_bn = _translate(translator, doc_terms)
+        key_terms_payload = [
+            {"en": t, "bn": b or "", "evidence": _doc_term_evidence(t, passages or ())}
+            for t, b in zip(doc_terms, term_bn)
+        ]
+        
+        topics = _topics_from_passages(passages or (), limit=4)
+        evidence_segment_ids = []
+
+    return {
+        "title": session_title,
+        "summary_bn": summary_bn,
+        "summary_en": summary_en,
+        "key_terms": key_terms_payload,
+        "topics": topics,
+        "sources": [p["source"] for p in doc_points] if "doc_points" in locals() else [],
+        "evidence_segment_ids": evidence_segment_ids,
+        "generated_by": "extractive-v1",
+        "insufficient_content": False,
+    }
 
     sentences = select_summary_sentences(usable, max_sentences=max_sentences)
     en_texts = [s.text for s in sentences]
@@ -187,3 +294,72 @@ def _term_evidence(term: str, segments: Sequence[dict[str, Any]]) -> dict[str, A
                 "quote_en": text,
             }
     return None
+
+
+def _split_into_sentences(text: str) -> list[str]:
+    """Split text into sentences using punctuation."""
+    import re
+    # Split on sentence-ending punctuation followed by space or end of string
+    sentences = re.split(r'(?<=[.!?])\s+', text.strip())
+    return [s.strip() for s in sentences if s.strip()]
+
+
+def _extract_key_terms_from_text(text: str, limit: int = 8) -> list[str]:
+    """Extract key terms from text using word frequency and capitalization."""
+    from .transcript_utils import term_frequencies
+    
+    # Split into sentences and use existing term_frequencies logic
+    sentences = _split_into_sentences(text)
+    tf = term_frequencies([type('Sentence', (), {'text': s}) for s in sentences])
+    
+    # Score terms by frequency and capitalization
+    scored = []
+    for term, freq in tf.items():
+        if len(term) < 3:
+            continue
+        score = freq
+        # Boost capitalized terms
+        if term[0].isupper():
+            score += 2
+        scored.append((term, score))
+    
+    scored.sort(key=lambda x: -x[1])
+    return [t for t, _ in scored[:limit]]
+
+
+def _doc_term_evidence(term: str, passages: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
+    """Find evidence for a term in document passages."""
+    for passage in passages:
+        text = passage.get("text", "")
+        if term.lower() in text.lower():
+            return {
+                "document": passage.get("document", ""),
+                "page": passage.get("page", 0),
+                "quote_en": text[:200],
+            }
+    return None
+
+
+def _topics_from_passages(passages: Sequence[dict[str, Any]], limit: int = 4) -> list[dict[str, Any]]:
+    """Extract topics from document passages."""
+    all_text = " ".join(p.get("text", "") for p in passages)
+    sentences = _split_into_sentences(all_text)
+    if not sentences:
+        return []
+    from .transcript_utils import term_frequencies
+    tf = term_frequencies([type('Sentence', (), {'text': s}) for s in sentences])
+    ranked = sorted(tf.items(), key=lambda kv: -kv[1])[: limit * 2]
+    topics = []
+    used = set()
+    for term, _count in ranked:
+        if term in used or len(topics) >= limit:
+            continue
+        used.add(term)
+        topics.append({
+            "label_en": term,
+            "label_bn": "",
+            "start_s": 0.0,
+            "segment_id": None,
+        })
+    return topics
+

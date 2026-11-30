@@ -6,7 +6,7 @@
   --line: #2a3441;
   --text: #e6edf3;
   --muted: #97a3b3;
-  --accent: #2ea043;
+  --accent: #1f883d; /* 4.5:1 AA on white */
   --accent-2: #1f6feb;
   --warn: #d29922;
   --bad: #f85149;
@@ -74,6 +74,7 @@ button, .btn {
 button:hover { filter: brightness(1.08); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 button.primary { background: var(--accent); }
+button.primary:hover { background: #187032; }
 button.ghost { background: transparent; border-color: var(--line); color: var(--text); }
 button.danger { background: transparent; border-color: var(--bad); color: var(--bad); }
 button.small { padding: .35rem .6rem; min-height: 34px; font-size: .9rem; }
@@ -95,6 +96,17 @@ label { display: block; font-size: .9rem; color: var(--muted); margin: .5rem 0 .
 .pill.ok { color: #7ee787; border-color: #23543a; }
 .pill.bad { color: #ff9492; border-color: #57292b; }
 .pill.warn { color: #e3b341; border-color: #54421a; }
+
+/* Status badges for live/paused/reconnecting/latency/students */
+.badge { display: inline-flex; align-items: center; gap: .3rem;
+  padding: .15rem .5rem; border-radius: 999px; font-size: .75rem; font-weight: 600; }
+.badge-live { background: #1f883d; color: white; }
+.badge-paused { background: #d29922; color: #0d1117; }
+.badge-reconnecting { background: #a371f7; color: white; animation: pulse 1.5s infinite; }
+.badge-latency { background: #30363d; color: #e6edf3; }
+.badge-students { background: #388bfd; color: white; }
+
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.6; } }
 
 /* Captions */
 .transcript { display: flex; flex-direction: column; gap: .6rem; }

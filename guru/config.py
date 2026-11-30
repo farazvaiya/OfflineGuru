@@ -87,6 +87,11 @@ class AsrConfig:
     # decode on a slow CPU.
     commit_confidence: float = 0.9
 
+    # -- optional CUDA acceleration -----------------------------------------
+    # CPU int8 is the safe default. Set GURU_ASR__CUDA=1 to enable GPU.
+    cuda: bool = False
+    cuda_compute_type: str = "float16"
+
 
 @dataclass
 class TranslateConfig:
@@ -109,6 +114,8 @@ class TranslateConfig:
     bn_en_model_dir: str = "models/opus-bn-en-ct2"
     bn_en_tokenizer_dir: str = "models/opus-bn-en-src"
     enabled: bool = True
+    # Domain glossary override: post-translation term rewrite from teacher vocabulary.
+    glossary_enabled: bool = True
 
     # -- incremental translation -------------------------------------------
     # A phrase closes (and is translated) when it ends with sentence
@@ -155,6 +162,10 @@ class EducationConfig:
     # Marian model is en->bn only, so the corpus is translated at upload time
     # instead of translating the query.
     bilingual_index: bool = True
+    # Synonym-aware grading: expand rubric terms with science glossary + WordNet.
+    synonym_grading_enabled: bool = True
+    # WordNet data directory (bundled in repo for offline use).
+    wordnet_data_dir: str = "data/glossary/nltk_data"
 
 
 @dataclass
@@ -196,6 +207,10 @@ class AudioConfig:
     sample_rate: int = 16000
     channels: int = 1
     input_wav: str | None = None  # if set, replay this file instead of mic
+    # Audio backend: "auto" (sounddevice on Win/macOS, arecord on Linux), "sounddevice", "arecord"
+    backend: str = "auto"
+    # Mic mode: "hands_free" (continuous VAD) or "push_to_talk" (manual trigger)
+    mic_mode: str = "hands_free"  # "hands_free" | "push_to_talk"
 
 
 @dataclass

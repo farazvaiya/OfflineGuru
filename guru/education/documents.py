@@ -27,7 +27,7 @@ import numpy as np
 MAX_BYTES = 25 * 1024 * 1024
 MAX_PAGES = 400
 MAX_EXTRACTED_CHARS = 400_000
-SUPPORTED_SUFFIXES = {".pdf", ".pptx", ".txt", ".md"}
+SUPPORTED_SUFFIXES = {".pdf", ".pptx", ".docx", ".txt", ".md"}
 DIM = 512
 
 # PPTX slide XML namespaces.
@@ -78,6 +78,8 @@ def extract_pages(data: bytes, filename: str) -> list[Page]:
         pages = _extract_pdf(data)
     elif suffix == ".pptx":
         pages = _extract_pptx(data)
+    elif suffix == ".docx":
+        pages = _extract_docx(data)
     else:
         text = data.decode("utf-8", errors="replace")
         pages = [Page(number=1, text=text)]
@@ -133,6 +135,52 @@ def _extract_pptx(data: bytes) -> list[Page]:
         raise
     except (zipfile.BadZipFile, KeyError) as exc:
         raise DocumentError(f"Could not read PPTX: {exc}") from exc
+
+
+def _extract_docx(data: bytes) -> list[Page]:
+    """Extract text from DOCX file using stdlib zipfile + xml.etree.ElementTree."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            names = zf.namelist()
+            # Guard against a decompression bomb
+            declared = sum(info.file_size for info in zf.infolist())
+            if declared > MAX_BYTES * 8:
+                raise DocumentError("DOCX expands too large to be safe")
+            # DOCX stores main content in word/document.xml
+            if "word/document.xml" not in names:
+                raise DocumentError("Invalid DOCX: missing word/document.xml")
+            xml_content = zf.read("word/document.xml")
+            return [Page(number=1, text=_docx_text(xml_content))]
+    except DocumentError:
+        raise
+    except (zipfile.BadZipFile, KeyError) as exc:
+        raise DocumentError(f"Could not read DOCX: {exc}") from exc
+
+
+def _docx_text(xml: bytes) -> str:
+    """Extract text from DOCX word/document.xml."""
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return ""
+    # DOCX namespace
+    W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines: list[str] = []
+    for paragraph in root.iter(f"{W}p"):
+        text = "".join(node.text or "" for node in paragraph.iter(f"{W}t")).strip()
+        if text:
+            lines.append(text)
+    # Also extract text from tables
+    for table in root.iter(f"{W}tbl"):
+        for row in table.iter(f"{W}tr"):
+            row_text = []
+            for cell in row.iter(f"{W}tc"):
+                cell_text = "".join(node.text or "" for node in cell.iter(f"{W}t")).strip()
+                if cell_text:
+                    row_text.append(cell_text)
+            if row_text:
+                lines.append(" | ".join(row_text))
+    return "\n".join(lines)
 
 
 def _slide_text(xml: bytes) -> str:
