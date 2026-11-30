@@ -39,3 +39,6 @@ OptiLearn/
 # OS noise
 .DS_Store
 *.swp
+
+# Python build metadata
+offline_guru.egg-info/
