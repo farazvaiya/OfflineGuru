@@ -404,7 +404,7 @@ def test_exam_ui_references_only_real_backend_routes() -> None:
         pattern = re.sub(r"\\\{[^}]+\\\}", r"[^/]+", pattern)
         patterns.append(re.compile("^" + pattern + "$"))
 
-    used = _js_exam_paths()
+    used = list(_js_exam_paths())
     assert used, "the browser code must call the exam API"
 
     for path in used:
