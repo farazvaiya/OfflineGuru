@@ -19,6 +19,7 @@ from typing import Any
 
 from .asr import ModelUnavailable
 from .config import Settings, TranslateConfig
+from .storage import Storage
 
 log = logging.getLogger(__name__)
 
@@ -332,6 +333,56 @@ class PassthroughTranslator:
 
     def translate(self, text: str) -> Translation:
         return self.translate_batch([text])[0]
+
+
+class GlossaryPostProcessor:
+    """Post-translation glossary term rewrite using compiled regex patterns.
+
+    Loads glossary entries from storage and compiles word-boundary, case-insensitive
+    patterns per target language. Applied after translation but before publish.
+    """
+
+    def __init__(self, storage: Storage, session_id: str) -> None:
+        self.storage = storage
+        self.session_id = session_id
+        self._compiled: dict[str, list[tuple[re.Pattern, str]]] = {"en": [], "bn": []}
+        self._load_and_compile()
+
+    def _load_and_compile(self) -> None:
+        """Load glossary from storage and compile regex patterns."""
+        glossary = self.storage.get_glossary(self.session_id)
+        if not glossary:
+            return
+        for entry in glossary:
+            source = entry.get("source", "").strip()
+            en_term = entry.get("en", "").strip()
+            bn_term = entry.get("bn", "").strip()
+            if not source:
+                continue
+            pattern_str = r"\b" + re.escape(source) + r"\b"
+            try:
+                pattern = re.compile(pattern_str, re.IGNORECASE)
+            except re.error:
+                log.warning("Invalid glossary pattern for source: %s", source)
+                continue
+            if en_term:
+                self._compiled["en"].append((pattern, en_term))
+            if bn_term:
+                self._compiled["bn"].append((pattern, bn_term))
+
+    def reload(self) -> None:
+        """Reload glossary from storage (call after teacher updates glossary)."""
+        self._compiled = {"en": [], "bn": []}
+        self._load_and_compile()
+
+    def process(self, translated_text: str, target_lang: str) -> str:
+        """Apply glossary corrections to translated text."""
+        if target_lang not in self._compiled:
+            return translated_text
+        result = translated_text
+        for pattern, replacement in self._compiled[target_lang]:
+            result = pattern.sub(replacement, result)
+        return result
 
 
 def build_translator(settings: Settings) -> Any:

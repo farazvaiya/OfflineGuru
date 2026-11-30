@@ -209,6 +209,8 @@ class AudioConfig:
     input_wav: str | None = None  # if set, replay this file instead of mic
     # Audio backend: "auto" (sounddevice on Win/macOS, arecord on Linux), "sounddevice", "arecord"
     backend: str = "auto"
+    # Mic mode: "hands_free" (continuous VAD) or "push_to_talk" (manual trigger)
+    mic_mode: str = "hands_free"  # "hands_free" | "push_to_talk"
 
 
 @dataclass
