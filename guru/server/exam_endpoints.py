@@ -9,12 +9,10 @@ import asyncio
 import hashlib
 import logging
 import time
-from pathlib import Path
 from typing import Any
 
 from fastapi import Header, HTTPException, Query, Request, WebSocket
 
-from .. import net
 from ..config import Settings
 from ..education.exam import (
     ExamError,

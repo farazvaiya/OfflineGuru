@@ -30,9 +30,9 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
-import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = ROOT / "models"
@@ -69,7 +69,7 @@ def git_hash_for_repo(repo_id: str, local_dir: Path) -> str | None:
         api = HfApi()
         meta = api.model_info(repo_id)
         return getattr(meta, "sha", None) or getattr(meta, "commit_hash", None) or None
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
         log(f"revision lookup failed for {repo_id}: {exc}")
         return None
 
@@ -168,29 +168,35 @@ def write_manifest(en_bn: dict[str, Any], bn_en: dict[str, Any]) -> None:
         "",
         "| Direction | HF repo | Revision | CT2 dir | Source (MB) | CT2 (MB) | License |",
         "|---|---|---|---|---|---|---|",
-        f"| EN->BN | `{en_bn['repo_id']}` | {en_bn['revision'] or 'n/a'} | "
-        f"`{Path(en_bn['ct2_dir']).relative_to(ROOT)}` | {en_bn['source_mb']} | "
-        f"{en_bn['ct2_mb']} | {en_bn['license']} |",
-        f"| BN->EN | `{bn_en['repo_id']}` | {bn_en['revision'] or 'n/a'} | "
-        f"`{Path(bn_en['ct2_dir']).relative_to(ROOT)}` | {bn_en['source_mb']} | "
-        f"{bn_en['ct2_mb']} | {bn_en['license']} |",
+        (
+            f"| EN->BN | `{en_bn['repo_id']}` | {en_bn['revision'] or 'n/a'} | "
+            f"`{Path(en_bn['ct2_dir']).relative_to(ROOT)}` | {en_bn['source_mb']} | "
+            f"{en_bn['ct2_mb']} | {en_bn['license']} |"
+        ),
+        (
+            f"| BN->EN | `{bn_en['repo_id']}` | {bn_en['revision'] or 'n/a'} | "
+            f"`{Path(bn_en['ct2_dir']).relative_to(ROOT)}` | {bn_en['source_mb']} | "
+            f"{bn_en['ct2_mb']} | {bn_en['license']} |"
+        ),
         "",
         "## Conversion settings",
         "",
-        f"- Engine: ``ctranslate2.converters.TransformersConverter``",
+        "- Engine: ``ctranslate2.converters.TransformersConverter``",
         f"- Quantization: {en_bn['compute_type']}",
-        f"- ctranslate2: 4.8.3",
-        f"- transformers: 5.20.2",
-        f"- Python: 3.14.7",
+        "- ctranslate2: 4.8.3",
+        "- transformers: 5.20.2",
+        "- Python: 3.14.7",
         "",
         "## Offline check",
         "",
         "```bash",
         "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \\",
-        "  .venv/bin/python -c \"from guru.opus_benchmark import make_en_to_bn_adapter, make_bn_to_en_adapter; "
-        "from guru.opus_benchmark import OpusAdapterSettings; "
-        "s = OpusAdapterSettings(...); "
-        "a = make_en_to_bn_adapter(s); a.load(); print('EN->BN OK')\"",
+        (
+            "  .venv/bin/python -c \"from guru.opus_benchmark import make_en_to_bn_adapter, "
+            "make_bn_to_en_adapter; from guru.opus_benchmark import OpusAdapterSettings; "
+            "s = OpusAdapterSettings(...); a = make_en_to_bn_adapter(s); a.load(); "
+            "print('EN->BN OK')\""
+        ),
         "```",
         "",
     ]

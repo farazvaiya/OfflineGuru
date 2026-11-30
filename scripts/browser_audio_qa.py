@@ -77,7 +77,7 @@ def main() -> int:
         while time.time() < end:
             try:
                 return d.exec(browser, script, args)
-            except Exception:
+            except (RuntimeError, TimeoutError, urllib.error.URLError):
                 time.sleep(.1)
         raise TimeoutError(script)
 
@@ -86,7 +86,7 @@ def main() -> int:
         while time.time() < end:
             try:
                 return d_b.exec(browser_b, script, args)
-            except Exception:
+            except (RuntimeError, TimeoutError, urllib.error.URLError):
                 time.sleep(.1)
         raise TimeoutError(script)
 

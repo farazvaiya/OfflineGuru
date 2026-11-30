@@ -10,9 +10,6 @@ import hashlib
 import io
 import json
 import logging
-import mimetypes
-import os
-import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -186,7 +183,7 @@ def extract_exam_pages(data: bytes, filename: str) -> ExamPaper:
 
     total_chars = sum(len(p) for p in pages)
     if total_chars > 400_000:
-        raise ExamError(f"Extracted text exceeds 400,000 characters")
+        raise ExamError("Extracted text exceeds 400,000 characters")
 
     if not any(p.strip() for p in pages):
         raise ExamError(
@@ -216,7 +213,6 @@ def _extract_pdf(data: bytes) -> list[str]:
 def _extract_docx(data: bytes) -> list[str]:
     """Extract text from DOCX."""
     import zipfile
-    from xml.etree import ElementTree as ET
 
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as zf:

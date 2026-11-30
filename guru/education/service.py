@@ -142,9 +142,8 @@ class EducationService:
             score=result.score,
             feedback=result.feedback_en,
             needs_review=result.needs_review,
+            topic=question.get("topic", "general"),
         )
-        if result.is_correct is not None:
-            self.storage.bump_topic(session_id, student_id, question.get("topic", "general"), result.is_correct)
 
         payload = result.to_dict()
         payload.update(

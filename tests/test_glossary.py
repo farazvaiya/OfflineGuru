@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
+from guru.audio import PushToTalkCapture
+from guru.audio_backends import AreCapture, SoundDeviceCapture, create_capture
 from guru.bilingual import LanguagePairRegistry
 from guru.config import Settings
 from guru.storage import Storage
 from guru.translate import GlossaryPostProcessor
-from guru.audio import PushToTalkCapture
-from guru.audio_backends import SoundDeviceCapture, AreCapture, create_capture
 
 
 def test_glossary_post_processor_basic():
@@ -288,8 +288,8 @@ def test_pipeline_batch_glossary_correction():
         storage.upsert_glossary(sid, entries)
 
         # Create pipeline with mock components
-        from guru.config import Settings
         from guru.bus import EventBus
+        from guru.config import Settings
         from guru.pipeline import ClassroomPipeline
 
         settings = Settings()
@@ -344,8 +344,8 @@ def test_pipeline_reload_glossary():
     try:
         sid = storage.create_session("Test", "tok", "TEST01", "en", "bn")
 
-        from guru.config import Settings
         from guru.bus import EventBus
+        from guru.config import Settings
         from guru.pipeline import ClassroomPipeline
 
         settings = Settings()

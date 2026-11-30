@@ -2,29 +2,26 @@
 
 from __future__ import annotations
 
-import hashlib
-import io
-import time
-import zipfile
-from pathlib import Path
-
-import pytest
-
-from guru.education.exam import (
-    get_exam_paper_for_student,
-    ExamError,
-    ExamService,
-    detect_format,
-    extract_exam_pages,
-    validate_exam_upload,
-    check_zip_bomb,
-)
-from guru.config import load_settings
-from guru.storage import Storage
-
 # Sample PDF content - create a valid PDF using pypdf
 import io as _io
+import time
+import zipfile
+
+import pytest
 from pypdf import PdfWriter
+
+from guru.config import load_settings
+from guru.education.exam import (
+    ExamError,
+    ExamService,
+    check_zip_bomb,
+    detect_format,
+    extract_exam_pages,
+    get_exam_paper_for_student,
+    validate_exam_upload,
+)
+from guru.storage import Storage
+
 
 def _make_sample_pdf() -> bytes:
     writer = PdfWriter()
@@ -301,8 +298,8 @@ class TestExamService:
         exam_service.upload_exam_paper(sid, SAMPLE_DOCX, "exam.docx")
         paper = exam_service.get_exam_paper(sid)
         
-        exam1 = exam_service.create_exam_session(sid, "Exam 1", 60, paper["paper_id"])
-        exam2 = exam_service.create_exam_session(sid, "Exam 2", 90, paper["paper_id"])
+        exam_service.create_exam_session(sid, "Exam 1", 60, paper["paper_id"])
+        exam_service.create_exam_session(sid, "Exam 2", 90, paper["paper_id"])
         
         exams = exam_service.list_exam_sessions(sid)
         

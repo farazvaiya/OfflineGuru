@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """English -> Bangla translation quality harness.
 
 Runs the configured local translator over a fixed, author-written reference set
@@ -39,8 +40,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from guru.config import load_settings  # noqa: E402
-from guru.translate import build_translator  # noqa: E402
+from guru.config import load_settings
+from guru.translate import build_translator
 
 BN_DIGITS = str.maketrans("0123456789", "০১২৩৪৫৬৭৮৯")
 

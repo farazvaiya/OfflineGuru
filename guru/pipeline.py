@@ -480,10 +480,8 @@ class ClassroomPipeline:
         if window.duration_s <= 0:
             return False
         un_decoded = window.end_time - self._agreement.last_committed_time
-        if un_decoded >= 0.35:
-            return True
         # No audio worth decoding, but commit whatever the last hypothesis held.
-        return False
+        return un_decoded >= 0.35
 
     def _stream_decode(self, ended: bool) -> None:
         a = self.settings.asr
@@ -896,7 +894,7 @@ class ClassroomPipeline:
 
         if self.settings.tts.enabled and corrected_text:
             # Bounded backpressure stays on enrichment, never capture or ASR.
-            self._tts_q.put(
+            self._enqueue_tts(
                 {
                     "segment_id": seg["id"],
                     "text": corrected_text,
@@ -905,6 +903,34 @@ class ClassroomPipeline:
                     "finalized_at": job["finalized_at"],
                 }
             )
+
+    def _enqueue_tts(self, job: dict[str, Any]) -> None:
+        """Queue TTS work without blocking the caption path.
+
+        When the bounded queue is full, discard its oldest pending job and keep
+        the newest caption. A slow or unavailable voice engine must never hold
+        up caption delivery, and dropping the oldest pending audio preserves
+        the most recent material for the student.
+        """
+        try:
+            self._tts_q.put_nowait(job)
+            return
+        except queue.Full:
+            pass
+
+        try:
+            self._tts_q.get_nowait()
+        except queue.Empty:  # pragma: no cover - a consumer may win the race
+            pass
+        else:
+            self.stats.tts_queue_drops += 1
+            log.warning("TTS queue full, dropped the oldest pending caption")
+
+        try:
+            self._tts_q.put_nowait(job)
+        except queue.Full:  # pragma: no cover - only possible with another producer
+            self.stats.tts_queue_drops += 1
+            log.warning("TTS queue remained full after dropping the oldest caption")
 
     def _segment_payload(
         self,
@@ -1189,3 +1215,8 @@ class ClassroomPipeline:
                 else None
             ),
         }
+
+    @property
+    def tts_queue_drops(self) -> int:
+        """Number of pending TTS captions dropped to keep the queue non-blocking."""
+        return self.stats.tts_queue_drops

@@ -204,9 +204,12 @@ class LanguagePairRegistry:
         if self.backend == "marian" and not self.is_pair_available(source, target):
             # Check if NLLB pair is registered and available
             nllb_key = (source, target)
-            if nllb_key in self._pairs and self._pairs[nllb_key].get("backend") == "nllb":
-                if self.is_pair_available(source, target):
-                    return (source, target)
+            if (
+                nllb_key in self._pairs
+                and self._pairs[nllb_key].get("backend") == "nllb"
+                and self.is_pair_available(source, target)
+            ):
+                return (source, target)
         return None
 
 
