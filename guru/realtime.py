@@ -465,7 +465,7 @@ class SpeechWindow:
             if keep_context:
                 cut -= self.context_s
             cut = min(max(cut, self._buf_start), end)
-            n = int(round((cut - self._buf_start) * SAMPLE_RATE))
+            n = round((cut - self._buf_start) * SAMPLE_RATE)
             if n <= 0:
                 pass  # the whole buffer is newer than the frontier: keep all of it
             elif n < self._buf_len:

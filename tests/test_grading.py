@@ -5,7 +5,7 @@ from __future__ import annotations
 from guru.education.grading import _SCIENCE_SYNONYMS, _wordnet_synonyms, grade, grade_short
 
 
-def make_question(overrides: dict = None) -> dict:
+def make_question(overrides: dict | None = None) -> dict:
     """Create a standard short-answer question for testing."""
     q = {
         "type": "short",

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from pathlib import Path
 
 import pytest
 
+from guru.bus import EventBus
 from guru.config import load_settings
 from guru.pipeline import ClassroomPipeline
 from guru.storage import Storage
-from guru.bus import EventBus
 
 
 class MockASR:

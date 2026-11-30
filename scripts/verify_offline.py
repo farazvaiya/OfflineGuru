@@ -90,7 +90,7 @@ async def run(seconds: float) -> int:
     import soundfile as sf
 
     from guru.asr import WhisperAsr
-    from guru.bilingual import BidirectionalTranslator, BidirectionalPiperTts
+    from guru.bilingual import BidirectionalPiperTts, BidirectionalTranslator
     from guru.bus import EventBus
     from guru.config import load_settings
     from guru.education.service import EducationService

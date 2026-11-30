@@ -30,24 +30,25 @@ FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320
 
 # Re-export from audio_backends for backward compatibility
 from .audio_backends import (
-    AreCapture,  # noqa: F401
-    SoundDeviceCapture,  # noqa: F401
-    create_capture,  # noqa: F401
+    AreCapture,
+    AudioCapture,
+    SoundDeviceCapture,
+    create_capture,
 )
 
 __all__ = [
-    "AudioCapture",
-    "SoundDeviceCapture",
+    "FRAME_MS",
+    "FRAME_SAMPLES",
+    "SAMPLE_RATE",
     "AreCapture",
-    "create_capture",
+    "AudioCapture",
+    "MicCapture",
     "PushToTalkCapture",
     "Segment",
     "Segmenter",
+    "SoundDeviceCapture",
     "WavSource",
-    "MicCapture",
-    "SAMPLE_RATE",
-    "FRAME_MS",
-    "FRAME_SAMPLES",
+    "create_capture",
 ]
 
 

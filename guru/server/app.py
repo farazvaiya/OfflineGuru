@@ -36,17 +36,20 @@ from pydantic import BaseModel, Field
 from .. import net
 from ..asr import WhisperAsr
 from ..audio import WavSource, create_capture
-from ..bilingual import BidirectionalPiperTts, BidirectionalTranslator, language_pair
+from ..bilingual import (
+    BidirectionalPiperTts,
+    BidirectionalTranslator,
+    NullBidirectionalTts,
+    language_pair,
+)
 from ..bus import EventBus
 from ..config import Settings, load_settings
 from ..education.documents import MAX_BYTES, Chunk, DocumentError, chunk_pages, extract_pages
 from ..education.service import EducationService
-from ..education.exam import ExamError, extract_exam_pages
-from .exam_endpoints import register_exam_endpoints
 from ..logsafe import install_log_redaction
 from ..pipeline import ClassroomPipeline
 from ..storage import Storage
-from ..tts import NullTts
+from .exam_endpoints import register_exam_endpoints
 
 log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
@@ -220,8 +223,8 @@ def _forget_session_audio(storage: Storage, tts: Any, session_id: str) -> int:
     Purges cache entries for bn, en, and translated_text fields."""
     texts = []
     for s in storage.list_segments(session_id):
-        for field in ("bn", "en", "translated_text"):
-            val = s.get(field, "")
+        for column in ("bn", "en", "translated_text"):
+            val = s.get(column, "")
             if val:
                 texts.append(val)
     return tts.forget_cached(texts)
@@ -242,14 +245,14 @@ def _bilingual_chunks(ctx: AppContext, chunks: list[Chunk]) -> tuple[list[dict[s
         if _BANGLA_RE.search(chunk.text):
             row["text_bn"] = chunk.text
     if not ctx.settings.education.bilingual_index:
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
 
     pending = [i for i, c in enumerate(chunks) if rows[i]["text_bn"] is None and c.text.strip()]
     if not pending:
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
     if not getattr(ctx.translator, "available", False):
         log.info("bilingual indexing skipped: translation model unavailable")
-        return rows, sum(1 for r in rows if r["text_bn"])
+        return rows, sum(1 for r in rows if r["text_bn"]), False
 
     started = time.monotonic()
     chars = 0
@@ -305,7 +308,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     asr = WhisperAsr(settings)
     translator = BidirectionalTranslator(settings)
-    tts = BidirectionalPiperTts(settings) if settings.tts.enabled else NullTts()
+    tts = BidirectionalPiperTts(settings) if settings.tts.enabled else NullBidirectionalTts()
     pipeline = ClassroomPipeline(settings, bus, storage, asr, translator, tts)
     education = EducationService(settings, storage, translator)
 
@@ -642,6 +645,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "e2e_ms": storage.metric_summary("e2e_ms", session_id),
             },
             "models": ctx.model_status,
+            "warnings": _health_warnings(ctx),
         }
 
     @app.get("/api/teacher/session/{session_id}/segments")
@@ -678,19 +682,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         
         # Apply glossary corrections to the edited segment
         updated = storage.get_segment(segment_id) or seg
-        if ctx.pipeline.status == "running" and ctx.pipeline.session_id == seg["session_id"]:
-            if ctx.pipeline._glossary_processor is not None:
-                translated_text = updated.get("translated_text", "")
-                if translated_text:
-                    corrected = ctx.pipeline._glossary_processor.process(translated_text, target_lang)
-                    if corrected != translated_text:
-                        storage.update_segment(
-                            segment_id,
-                            en=corrected if target_lang == "en" else updated.get("en", ""),
-                            bn=corrected if target_lang == "bn" else updated.get("bn", ""),
-                            translated_text=corrected,
-                        )
-                        updated = storage.get_segment(segment_id) or updated
+        if (
+            ctx.pipeline.status == "running"
+            and ctx.pipeline.session_id == seg["session_id"]
+            and ctx.pipeline._glossary_processor is not None
+        ):
+            translated_text = updated.get("translated_text", "")
+            if translated_text:
+                corrected = ctx.pipeline._glossary_processor.process(translated_text, target_lang)
+                if corrected != translated_text:
+                    storage.update_segment(
+                        segment_id,
+                        en=corrected if target_lang == "en" else updated.get("en", ""),
+                        bn=corrected if target_lang == "bn" else updated.get("bn", ""),
+                        translated_text=corrected,
+                    )
+                    updated = storage.get_segment(segment_id) or updated
         
         ctx.bus.publish(
             {"type": "segment.updated", "session_id": seg["session_id"], "segment": _public_segment(updated)},
@@ -803,10 +810,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(
                 409, f"This session already has {settings.education.max_documents_per_session} documents"
             )
-        declared = int(request.headers.get("content-length") or 0)
+        raw_length = request.headers.get("content-length")
+        declared = 0
+        if raw_length is not None:
+            try:
+                declared = int(raw_length)
+            except ValueError as exc:
+                raise HTTPException(400, "Invalid Content-Length header") from exc
+            if declared < 0:
+                raise HTTPException(400, "Invalid Content-Length header")
         if declared > MAX_BYTES:
             raise HTTPException(413, f"File is larger than {MAX_BYTES // (1024 * 1024)} MB")
-        data = await request.body()
+        chunks: list[bytes] = []
+        streamed_size = 0
+        async for chunk in request.stream():
+            streamed_size += len(chunk)
+            if streamed_size > MAX_BYTES:
+                raise HTTPException(413, f"File is larger than {MAX_BYTES // (1024 * 1024)} MB")
+            chunks.append(chunk)
+        data = b"".join(chunks)
         # One extraction at a time: two concurrent uploads would double the load
         # the ASR thread has to share the interpreter with.
         if not _UPLOAD_LOCK.acquire(blocking=False):

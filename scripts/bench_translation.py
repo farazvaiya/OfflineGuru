@@ -22,11 +22,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import time
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -35,16 +35,13 @@ import psutil
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from guru.config import Settings, TranslateConfig
-from guru.translate import MarianTranslator, NllbTranslator
-
 from guru.opus_benchmark import (
     OpusAdapterSettings,
     OpusDirectionConfig,
-    make_en_to_bn_adapter,
     make_bn_to_en_adapter,
+    make_en_to_bn_adapter,
 )
-
+from guru.translate import MarianTranslator
 
 # ---------------------------------------------------------------------------
 # Test sentences
@@ -167,9 +164,9 @@ BN_TO_EN_SENTENCES = [
 
 def _try_import_chrF():
     try:
-        from sacrebleu import bleu, chrF
+        from sacrebleu import chrF
         return chrF
-    except Exception:
+    except ImportError:
         return None
 
 
@@ -187,17 +184,13 @@ def compute_chrf(hypotheses: list[str], references: list[str]) -> dict[str, Any]
             "chrF_status": "PASS",
             "note": "chrF via sacrebleu",
         }
-    except Exception as exc:
+    except (RuntimeError, TypeError, ValueError) as exc:
         return {"chrF": None, "chrF_status": "NOT_TESTED",
                 "note": f"sacrebleu call failed: {exc}"}
 
 
 def _try_import_comet():
-    try:
-        from comet import load_from_checkpoint
-        return True
-    except Exception:
-        return False
+    return find_spec("comet") is not None
 
 
 def compute_comet(hypotheses: list[str], references: list[str],
@@ -217,7 +210,7 @@ def compute_comet(hypotheses: list[str], references: list[str],
         return {"comet": round(float(out["scores"][0]), 3),
                 "comet_status": "PASS",
                 "note": "COMET-22 (first run may download the model)"}
-    except Exception as exc:
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError) as exc:
         return {"comet": None, "comet_status": "NOT_TESTED",
                 "note": f"COMET failed: {exc}"}
 
@@ -297,7 +290,7 @@ def _bench_one_candidate(spec: CandidateSpec, sentences: list[str],
                 warmup_lat.append((time.perf_counter() - t0) * 1000)
                 if res.skipped:
                     skipped += 1
-            except Exception as exc:
+            except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
                 log.warning("warmup translate failed for %s: %s", spec.name, exc)
 
     # Full run
@@ -325,7 +318,7 @@ def _bench_one_candidate(spec: CandidateSpec, sentences: list[str],
                 skipped += 0
             else:
                 skipped += 1
-        except Exception as exc:
+        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
             log.warning("translate failed for %s [%d]: %s", spec.name, i, exc)
             out.append({"source": s, "text": "", "latency_ms": 0.0, "skipped": True,
                         "reason": f"error: {exc}"})
@@ -381,7 +374,6 @@ def _build_production_en_bn() -> MarianTranslator:
 def _build_production_bn_en() -> MarianTranslator:
     """Candidate A: production code has NO BN->EN model — this is BLOCKED."""
     from guru.config import load_settings
-    from guru.asr import ModelUnavailable
     s = load_settings()
     s.translate.backend = "marian"
     # The production MarianTranslator only does EN->BN; there is no trained
@@ -614,7 +606,7 @@ def main() -> int:
                 for o in candidate["per_sentence"][:6]:
                     if o["text"]:
                         print(f"    [{o['latency_ms']:.0f}ms] {o['source'][:50]!r} -> {o['text'][:60]!r}")
-            except Exception as exc:
+            except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
                 import traceback
                 traceback.print_exc()
                 dir_result["candidates"][spec.name] = {
